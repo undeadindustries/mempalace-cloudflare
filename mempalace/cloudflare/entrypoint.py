@@ -31,7 +31,7 @@ _MCP_ALLOWED_METHOD = "POST"
 
 # Newest first. The Worker only serves tools with JSON responses, which every
 # version listed here supports unchanged.
-_SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
 def negotiate_protocol_version(requested: object) -> str:
@@ -380,10 +380,19 @@ class CloudflareMemPalaceApp:
     async def _handle_mcp(
         self,
         send: Callable,
-        body: Dict[str, Any],
+        body: Any,
         tools: CloudflarePalaceTools,
     ) -> None:
         """Handle MCP JSON-RPC 2.0 requests."""
+        if not isinstance(body, dict):
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+            await self._send_json(send, 200, resp)
+            return
+
         # A missing id means a notification. Do not dispatch and do not
         # return a JSON-RPC body — Cursor treats a result here as a failed handshake.
         if "id" not in body:
@@ -392,7 +401,8 @@ class CloudflareMemPalaceApp:
 
         req_id = body.get("id")
         method = body.get("method")
-        params = body.get("params", {})
+        raw_params = body.get("params")
+        params = {} if raw_params is None else raw_params
 
         if method == "initialize":
             resp = {
@@ -414,6 +424,15 @@ class CloudflareMemPalaceApp:
             await self._send_json(send, 200, resp)
             return
 
+        if method == "ping":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {},
+            }
+            await self._send_json(send, 200, resp)
+            return
+
         if method == "tools/list":
             tool_list = tools.get_tool_definitions()
             resp = {
@@ -425,9 +444,44 @@ class CloudflareMemPalaceApp:
             return
 
         if method == "tools/call":
+            if not isinstance(params, dict):
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'params' must be an object",
+                    },
+                }
+                await self._send_json(send, 200, resp)
+                return
+
             tool_name = params.get("name")
-            tool_args = params.get("arguments", {})
-            call_res = await tools.call_tool(tool_name, tool_args)
+            tool_args = params.get("arguments")
+            if not isinstance(tool_name, str) or not tool_name:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'name' must be a non-empty string",
+                    },
+                }
+                await self._send_json(send, 200, resp)
+                return
+            if tool_args is not None and not isinstance(tool_args, dict):
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'arguments' must be an object",
+                    },
+                }
+                await self._send_json(send, 200, resp)
+                return
+
+            call_res = await tools.call_tool(tool_name, tool_args or {})
             content_text = json.dumps(call_res) if not isinstance(call_res, str) else call_res
 
             resp = {

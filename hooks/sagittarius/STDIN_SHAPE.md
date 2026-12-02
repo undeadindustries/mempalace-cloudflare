@@ -8,8 +8,8 @@ Verified against the Sagittarius source (`internal/hooks/types.go`
 ```json
 {
   "session_id": "sagittarius-11974",
-  "transcript_path": "/Users/robs/.sagittarius/tmp/aes-demo1/chats/session-2026-08-16T05-48-cb4710e8.jsonl",
-  "cwd": "/Users/robs/src/aes-demo1",
+  "transcript_path": "/home/user/.sagittarius/tmp/example-project/chats/session-2026-08-16T05-48-cb4710e8.jsonl",
+  "cwd": "/home/user/src/example-project",
   "hook_event_name": "AfterAgent",
   "timestamp": "2026-09-27T01:00:00Z",
   "turn_index": 15

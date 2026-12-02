@@ -22,6 +22,7 @@ except (ImportError, ValueError):
 # Vectorize rejects ids longer than 64 bytes. Longer palace ids stay intact in
 # D1 and R2; only the vector key is a stable hash, with the real id in metadata.
 MAX_VECTOR_ID_BYTES = 64
+VECTORIZE_MAX_DELETE_IDS = 1000
 
 
 def vectorize_id(drawer_id: str) -> str:
@@ -305,12 +306,13 @@ class CloudflareVectorizeCollection:
 
         del_fn = getattr(self.vector_index, "deleteByIds", None)
         if del_fn is not None:
-            res = del_fn(as_js([vectorize_id(did) for did in target_ids]))
-            if hasattr(res, "__await__"):
-                await res
+            vec_ids = [vectorize_id(did) for did in target_ids]
+            for start in range(0, len(vec_ids), VECTORIZE_MAX_DELETE_IDS):
+                chunk = vec_ids[start : start + VECTORIZE_MAX_DELETE_IDS]
+                res = del_fn(as_js(chunk))
+                if hasattr(res, "__await__"):
+                    await res
         await self.d1.delete_drawers(target_ids)
-        if hasattr(self.d1, "delete_drawers_fts"):
-            await self.d1.delete_drawers_fts(target_ids)
         await self.r2.delete_drawers(target_ids)
 
     async def a_count(self) -> int:

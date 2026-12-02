@@ -313,3 +313,27 @@ def test_install_registers_both_events_once_and_keeps_other_hooks(hook, tmp_path
         assert f"--config {tmp_path / 'cf.json'}" in ours[0]["command"]
     assert {"command": "/other/hook.sh"} in document["hooks"]["stop"]
     assert list(hooks_json.parent.glob("hooks.json.bak-*"))
+
+
+def test_install_from_destination_and_relative_config_with_spaces(hook, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    # First install copies into ~/.mempalace/hooks/cloudflare/cursor_upload_hook.py
+    destination = hook.install(config_file=None)
+    assert destination.is_file()
+
+    # Re-running install when __file__ IS the destination must not raise SameFileError
+    monkeypatch.setattr(hook, "__file__", str(destination))
+    cfg_dir = tmp_path / "my configs"
+    cfg_dir.mkdir()
+    rel_cfg = "my configs/cf.json"
+    destination2 = hook.install(config_file=rel_cfg)
+    assert destination2 == destination
+
+    document = json.loads((tmp_path / ".cursor" / "hooks.json").read_text())
+    cmd = document["hooks"]["stop"][0]["command"]
+    expected_abs = str((tmp_path / rel_cfg).resolve())
+    assert expected_abs in cmd
+    # Path with space must be shell-quoted
+    assert f"'{expected_abs}'" in cmd or f'"{expected_abs}"' in cmd

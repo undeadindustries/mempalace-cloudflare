@@ -162,17 +162,70 @@ class CloudflarePalaceTools:
                 "inputSchema": spec["input_schema"],
             }
             if spec.get("read_only"):
-                defn["readOnlyHint"] = True
+                defn["annotations"] = {"readOnlyHint": True}
             definitions.append(defn)
         return definitions
 
     async def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Any:
-        """Execute a tool by name with arguments."""
+        """Execute a tool by name with arguments.
+
+        Strips internal transport/scheduler keys (underscore-prefixed keys such
+        as Sagittarius's ``_call_id`` and MCP ``_meta``, plus ``wait_for_previous``)
+        before validating against the tool's declared JSON Schema properties.
+        """
         reg = self._tools_registry()
         if name not in reg:
             return {"error": f"Unknown tool: {name}"}
-        handler = reg[name]["handler"]
-        args = arguments or {}
+        if arguments is not None and not isinstance(arguments, dict):
+            return {"error": "Invalid arguments: expected an object"}
+
+        spec = reg[name]
+        handler = spec["handler"]
+        schema = spec.get("input_schema", {})
+        schema_props = schema.get("properties", {})
+        required_props = schema.get("required", [])
+
+        args = {
+            k: v
+            for k, v in (arguments or {}).items()
+            if not k.startswith("_") and k != "wait_for_previous"
+        }
+
+        if name == "mempalace_search" and "limit" in args and "max_results" not in args:
+            args["max_results"] = args.pop("limit")
+
+        unknown = [k for k in args if k not in schema_props]
+        if unknown:
+            quoted = ", ".join(f"'{k}'" for k in unknown)
+            word = "parameter" if len(unknown) == 1 else "parameters"
+            return {"error": f"Unknown {word} {quoted} for tool {name}"}
+
+        missing = [r for r in required_props if r not in args or args[r] is None]
+        if missing:
+            quoted = ", ".join(f"'{k}'" for k in missing)
+            word = "parameter" if len(missing) == 1 else "parameters"
+            return {"error": f"Missing required {word} {quoted} for tool {name}"}
+
+        for key, value in list(args.items()):
+            if value is None:
+                continue
+            declared_type = schema_props.get(key, {}).get("type")
+            try:
+                if declared_type == "integer":
+                    if isinstance(value, bool):
+                        raise TypeError("boolean is not an integer")
+                    if not isinstance(value, int):
+                        if isinstance(value, float) and not value.is_integer():
+                            raise ValueError("non-integral float")
+                        args[key] = int(value)
+                elif declared_type == "number":
+                    if isinstance(value, bool):
+                        raise TypeError("boolean is not a number")
+                    if not isinstance(value, (int, float)):
+                        args[key] = float(value)
+            except (ValueError, TypeError):
+                return {"error": f"Invalid value for parameter '{key}'"}
+
         try:
             return await handler(**args)
         except Exception as e:
@@ -234,6 +287,10 @@ class CloudflarePalaceTools:
                         "max_results": {
                             "type": "integer",
                             "description": "Max results to return (default: 5)",
+                        },
+                        "context": {
+                            "type": "string",
+                            "description": "Background context for the search (optional; not embedded)",
                         },
                     },
                     "required": ["query"],
@@ -572,6 +629,7 @@ class CloudflarePalaceTools:
         wing: Optional[str] = None,
         room: Optional[str] = None,
         max_results: int = 5,
+        context: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         try:
             from .search import execute_hybrid_search
@@ -828,7 +886,6 @@ class CloudflarePalaceTools:
         ids = await self.reg.find_ids_by_source(source_file)
         if ids:
             await self.col.a_delete(ids=ids)
-            await self.reg.delete_drawers(ids)
         return {"source_file": source_file, "deleted_count": len(ids), "deleted_ids": ids}
 
     async def tool_diary_write(self, content: str, day: Optional[str] = None) -> Dict[str, Any]:

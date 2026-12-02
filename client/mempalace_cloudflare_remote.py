@@ -28,6 +28,7 @@ USER_AGENT = "mempalace-cloudflare-remote/0.1.0"
 ACCESS_CLIENT_ID_ENV = "CF_ACCESS_CLIENT_ID"
 ACCESS_CLIENT_SECRET_ENV = "CF_ACCESS_CLIENT_SECRET"
 _HTTP_FORBIDDEN = 403
+WORKER_MAX_PAGE_LIMIT = 100
 
 
 CONFIG_DIR_ENV = "MEMPALACE_CONFIG_DIR"
@@ -178,7 +179,8 @@ class CloudflareRemoteCollection(BaseCollection):
         """POST one JSON-RPC tools/call. An id is required so the Worker executes it.
 
         Messages without an id are notifications: the Worker answers 202 and
-        does not run the tool.
+        does not run the tool. Raises RuntimeError on JSON-RPC errors or tool
+        responses with ``isError: true`` so callers never silently drop writes.
         """
         payload = {
             "jsonrpc": "2.0",
@@ -187,7 +189,20 @@ class CloudflareRemoteCollection(BaseCollection):
             "params": {"name": name, "arguments": arguments},
         }
         self._next_rpc_id += 1
-        return self._request("POST", "/mcp", data=payload)
+        resp = self._request("POST", "/mcp", data=payload)
+        if isinstance(resp, dict):
+            if "error" in resp and resp["error"] is not None:
+                err = resp["error"]
+                msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                raise RuntimeError(f"MCP error calling {name}: {msg}")
+            result = resp.get("result")
+            if isinstance(result, dict) and result.get("isError"):
+                content = result.get("content") or []
+                detail = ""
+                if isinstance(content, list) and content and isinstance(content[0], dict):
+                    detail = str(content[0].get("text", ""))
+                raise RuntimeError(f"MCP tool {name} failed: {detail or result}")
+        return resp
 
     def add(
         self,
@@ -282,23 +297,42 @@ class CloudflareRemoteCollection(BaseCollection):
             out_metas = [it["metadata"] for it in items]
             return GetResult(ids=out_ids, documents=out_docs, metadatas=out_metas)
 
-        params: Dict[str, Any] = {"content": "true"}
+        if limit is not None and limit <= 0:
+            return GetResult(ids=[], documents=[], metadatas=[])
+
+        base_params: Dict[str, Any] = {"content": "true"}
         if where:
             if "wing" in where:
-                params["wing"] = where["wing"]
+                base_params["wing"] = where["wing"]
             if "room" in where:
-                params["room"] = where["room"]
-        if limit is not None:
-            params["limit"] = limit
-        if offset is not None:
-            params["offset"] = offset
+                base_params["room"] = where["room"]
 
-        res = self._request("GET", "/api/drawers", params=params)
-        drawers = res.get("drawers", [])
+        all_drawers: List[Dict[str, Any]] = []
+        current_offset = offset or 0
+        remaining = limit
+
+        while True:
+            page_limit = (
+                WORKER_MAX_PAGE_LIMIT
+                if remaining is None
+                else min(remaining, WORKER_MAX_PAGE_LIMIT)
+            )
+            params = {**base_params, "limit": page_limit, "offset": current_offset}
+            res = self._request("GET", "/api/drawers", params=params)
+            batch = res.get("drawers", [])
+            all_drawers.extend(batch)
+            if len(batch) < page_limit:
+                break
+            current_offset += len(batch)
+            if remaining is not None:
+                remaining -= len(batch)
+                if remaining <= 0:
+                    break
+
         return GetResult(
-            ids=[d["id"] for d in drawers],
-            documents=[d.get("content", "") for d in drawers],
-            metadatas=[d.get("metadata", {}) for d in drawers],
+            ids=[d["id"] for d in all_drawers],
+            documents=[d.get("content", "") for d in all_drawers],
+            metadatas=[d.get("metadata", {}) for d in all_drawers],
         )
 
     def delete(

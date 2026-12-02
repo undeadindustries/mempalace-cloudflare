@@ -9,6 +9,9 @@ import asyncio
 from typing import Any, Dict, List, Optional
 
 
+R2_MAX_DELETE_KEYS = 1000
+
+
 class R2DrawerStorage:
     """Handles verbatim drawer content persistence in Cloudflare R2."""
 
@@ -98,7 +101,9 @@ class R2DrawerStorage:
         if delete_fn is None:
             raise RuntimeError("R2 bucket binding does not have a 'delete' method")
 
-        # In Workers, delete can accept a single key or a list of keys
-        res = delete_fn(keys)
-        if hasattr(res, "__await__"):
-            await res
+        # R2 bucket.delete accepts at most 1000 keys per call
+        for start in range(0, len(keys), R2_MAX_DELETE_KEYS):
+            chunk = keys[start : start + R2_MAX_DELETE_KEYS]
+            res = delete_fn(chunk)
+            if hasattr(res, "__await__"):
+                await res

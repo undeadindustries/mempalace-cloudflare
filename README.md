@@ -118,6 +118,7 @@ cp wrangler.toml.example wrangler.toml
 
 npx wrangler d1 execute mempalace-kg --remote --file=migrations/0001_kg.sql
 npx wrangler d1 execute mempalace-kg --remote --file=migrations/0002_registry.sql
+npx wrangler d1 execute mempalace-kg --remote --file=migrations/0003_fts.sql
 
 npx wrangler r2 bucket create mempalace-drawers
 npx wrangler secret put MEMPALACE_API_KEY
@@ -202,7 +203,7 @@ You can configure the connection via `~/.mempalace/config.json`:
 }
 ```
 
-*Note on hooks:* setting `"backend": "cloudflare-remote"` in `config.json` directs `mempalace mine` and hook saves to the remote Worker rather than local storage. Leave your existing local backend selected until you are ready to switch your primary palace to Cloudflare.
+*Note on hooks and mining:* `cloudflare-remote` is for direct CLI queries and reads; do not use it as the target for `mempalace mine` (its filtered `get()` only supports `wing` and `room`, not `source_file`). To capture Cursor transcripts directly into Cloudflare without a local palace install, install `hooks/cloudflare/cursor_upload_hook.py --install`, which uploads transcripts straight to `POST /api/transcripts`.
 
 Alternatively, you can provide the credentials via environment variables:
 

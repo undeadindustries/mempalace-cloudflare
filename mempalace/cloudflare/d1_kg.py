@@ -5,7 +5,7 @@ Translates SQLite queries to Cloudflare D1 asynchronous calls: `env.DB.prepare(.
 Preserves exact schema, temporal filters, and entity-triple semantics from upstream.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import re
@@ -374,8 +374,12 @@ class D1KnowledgeGraph:
         adapter_name: Optional[str] = None,
     ) -> str:
         """Atomically invalidate an old triple and insert its successor."""
-        bound = boundary or datetime.now().strftime("%Y-%m-%d")
-        bound = sanitize_iso_temporal(bound, "boundary")
+        if not boundary:
+            bound = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            bound = sanitize_iso_temporal(boundary, "boundary")
+            if _is_date_only_temporal(bound):
+                bound = f"{bound}T00:00:00Z"
 
         old_sub_id = self._entity_id(old_subject)
         old_obj_id = self._entity_id(old_obj)
@@ -407,18 +411,17 @@ class D1KnowledgeGraph:
         now_str = datetime.now().isoformat()
         triple_id = make_triple_id(new_sub_id, new_pred, new_obj_id, bound, now_str)
 
-        # Ensure entities exist
-        props = json.dumps({})
+        # Ensure entities exist without clobbering existing type/properties
         batch_statements.append(
             (
-                "INSERT OR REPLACE INTO entities (id, name, type, properties) VALUES (?, ?, ?, ?)",
-                [new_sub_id, new_subject, "unknown", props],
+                "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
+                [new_sub_id, new_subject],
             )
         )
         batch_statements.append(
             (
-                "INSERT OR REPLACE INTO entities (id, name, type, properties) VALUES (?, ?, ?, ?)",
-                [new_obj_id, new_obj, "unknown", props],
+                "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
+                [new_obj_id, new_obj],
             )
         )
 

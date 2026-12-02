@@ -208,11 +208,17 @@ def test_mcp_initialize_and_tool_list():
         }
 
         for name in expected_read_only:
-            assert tools_by_name[name].get("readOnlyHint") is True, (
-                f"{name} must declare readOnlyHint: True"
+            assert tools_by_name[name].get("annotations", {}).get("readOnlyHint") is True, (
+                f"{name} must declare annotations.readOnlyHint: True"
+            )
+            assert "readOnlyHint" not in tools_by_name[name], (
+                f"{name} must not put readOnlyHint at top level"
             )
 
         for name in expected_write:
+            assert "annotations" not in tools_by_name[name], (
+                f"{name} is a write tool and must not declare annotations"
+            )
             assert "readOnlyHint" not in tools_by_name[name], (
                 f"{name} is a write tool and must not declare readOnlyHint"
             )
@@ -429,10 +435,10 @@ def test_mcp_initialize_negotiates_protocol_version():
             res = await send_asgi_request(app, "POST", "/mcp", body=body, headers=headers)
             return res["json"]["result"]["protocolVersion"]
 
-        for version in ("2024-11-05", "2025-03-26", "2025-06-18"):
+        for version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
             assert await negotiated({"protocolVersion": version}) == version
-        assert await negotiated({"protocolVersion": "1999-01-01"}) == "2025-06-18"
-        assert await negotiated(None) == "2025-06-18"
+        assert await negotiated({"protocolVersion": "1999-01-01"}) == "2025-11-25"
+        assert await negotiated(None) == "2025-11-25"
 
     asyncio.run(_test())
 
@@ -718,5 +724,237 @@ def test_backfill_fts_endpoint():
         hits = await tools.reg.search_fts("First")
         assert len(hits) == 1
         assert hits[0]["id"] == "drawer-bf-1"
+
+    asyncio.run(_test())
+
+
+def test_mcp_strips_internal_call_id_and_transport_keys():
+    async def _test():
+        env = create_test_env(api_key="key")
+        app = CloudflareMemPalaceApp(env=env)
+        headers = {b"authorization": b"Bearer key"}
+
+        # Sagittarius injects _call_id into every tools/call arguments object.
+        status_res = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_status",
+                    "arguments": {
+                        "_call_id": "call_abc123",
+                        "_meta": {"progressToken": "p1"},
+                        "wait_for_previous": True,
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert status_res["status"] == 200
+        assert status_res["json"]["result"]["isError"] is False
+        payload = json.loads(status_res["json"]["result"]["content"][0]["text"])
+        assert payload["total_drawers"] == 0
+
+        # Add a drawer and search with _call_id, context, and string/limit coercion
+        add_res = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": {
+                        "_call_id": "call_add_1",
+                        "wing": "sagittarius",
+                        "room": "mcp",
+                        "content": "Sagittarius sends _call_id on MCP tool calls.",
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert add_res["json"]["result"]["isError"] is False
+
+        search_res = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_search",
+                    "arguments": {
+                        "_call_id": "call_search_1",
+                        "query": "Sagittarius _call_id",
+                        "context": "Investigating MCP tool dispatch bug",
+                        "limit": "3",
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert search_res["status"] == 200
+        assert search_res["json"]["result"]["isError"] is False
+        hits = json.loads(search_res["json"]["result"]["content"][0]["text"])
+        assert len(hits) == 1
+        assert "_call_id" in hits[0]["text"]
+
+        # Diary read with _call_id and float-encoded integer
+        diary_res = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_diary_read",
+                    "arguments": {"_call_id": "call_diary_1", "limit": 5.0},
+                },
+            },
+            headers=headers,
+        )
+        assert diary_res["json"]["result"]["isError"] is False
+
+    asyncio.run(_test())
+
+
+def test_mcp_call_tool_validates_schema_and_envelope():
+    async def _test():
+        env = create_test_env(api_key="key")
+        app = CloudflareMemPalaceApp(env=env)
+        headers = {b"authorization": b"Bearer key"}
+
+        # ping returns empty object
+        ping_res = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers=headers,
+        )
+        assert ping_res["status"] == 200
+        assert ping_res["json"] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+        # Non-dict JSON-RPC envelope -> -32600
+        bad_env = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body=["not", "an", "object"],
+            headers=headers,
+        )
+        assert bad_env["json"]["error"]["code"] == -32600
+
+        # params: null on initialize succeeds
+        null_init = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": None},
+            headers=headers,
+        )
+        assert null_init["json"]["result"]["protocolVersion"] == "2025-11-25"
+
+        # arguments: null on zero-arg tool succeeds
+        null_args = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "mempalace_status", "arguments": None},
+            },
+            headers=headers,
+        )
+        assert null_args["json"]["result"]["isError"] is False
+
+        # Non-object arguments -> -32602
+        bad_args = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "mempalace_status", "arguments": ["bad"]},
+            },
+            headers=headers,
+        )
+        assert bad_args["json"]["error"]["code"] == -32602
+
+        # Unknown non-underscore parameter returns explicit error
+        unknown_arg = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": {"wing": "w", "room": "r", "text": "wrong param name"},
+                },
+            },
+            headers=headers,
+        )
+        assert unknown_arg["json"]["result"]["isError"] is True
+        err = json.loads(unknown_arg["json"]["result"]["content"][0]["text"])["error"]
+        assert "Unknown parameter 'text'" in err
+
+        # Missing required parameter returns explicit error
+        missing_arg = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": {"wing": "w"},
+                },
+            },
+            headers=headers,
+        )
+        assert missing_arg["json"]["result"]["isError"] is True
+        err = json.loads(missing_arg["json"]["result"]["content"][0]["text"])["error"]
+        assert "Missing required parameters" in err
+        assert "'room'" in err and "'content'" in err
+
+        # Boolean passed for integer parameter is rejected
+        bool_int = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_list_drawers",
+                    "arguments": {"limit": True},
+                },
+            },
+            headers=headers,
+        )
+        assert bool_int["json"]["result"]["isError"] is True
+        err = json.loads(bool_int["json"]["result"]["content"][0]["text"])["error"]
+        assert "Invalid value for parameter 'limit'" in err
 
     asyncio.run(_test())

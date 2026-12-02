@@ -607,3 +607,133 @@ def test_candidate_union_surfaces_lexical_only_hits():
         assert "renderFooter" in results[0]["text"]
 
     asyncio.run(_test())
+
+
+def test_d1_registry_chunks_over_100_bound_params():
+    async def _test():
+        db = FakeD1Database()
+        max_params_seen = 0
+        orig_prepare = db.prepare
+
+        class CheckingStmt:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def bind(self, *params):
+                nonlocal max_params_seen
+                assert len(params) <= 100, f"D1 statement exceeded 100 params: {len(params)}"
+                max_params_seen = max(max_params_seen, len(params))
+                return CheckingStmt(self._inner.bind(*params))
+
+            async def all(self):
+                return await self._inner.all()
+
+            async def run(self):
+                return await self._inner.run()
+
+        db.prepare = lambda sql: CheckingStmt(orig_prepare(sql))
+        reg = D1DrawerRegistry(db)
+
+        ids = [f"drawer-chunk-{i:03d}" for i in range(155)]
+        for did in ids:
+            await reg.upsert_drawer(
+                drawer_id=did,
+                wing="w",
+                room="r",
+                r2_key=f"drawers/{did}.txt",
+                content_hash=f"h-{did}",
+                metadata={"wing": "w", "room": "r"},
+            )
+            await reg.upsert_drawer_fts(drawer_id=did, wing="w", room="r", content=f"text {did}")
+
+        fetched = await reg.get_drawers(ids)
+        assert len(fetched) == 155
+        assert max_params_seen == 100
+
+        await reg.delete_drawers(ids)
+        assert await reg.count() == 0
+        assert await reg.search_fts("drawer") == []
+
+    asyncio.run(_test())
+
+
+def test_r2_and_vectorize_chunk_over_1000_deletes_without_duplicate_fts_delete():
+    async def _test():
+        r2_batches: List[int] = []
+        vec_batches: List[int] = []
+
+        class RecordingR2(FakeR2Bucket):
+            async def delete(self, keys: Any):
+                r2_batches.append(len(keys) if isinstance(keys, list) else 1)
+                await super().delete(keys)
+
+        class RecordingVec(FakeVectorizeIndex):
+            async def deleteByIds(self, ids: List[str]):
+                vec_batches.append(len(ids))
+                await super().deleteByIds(ids)
+
+        db = FakeD1Database()
+        reg = D1DrawerRegistry(db)
+        fts_delete_calls = 0
+        orig_del_fts = reg.delete_drawers_fts
+
+        async def tracked_del_fts(drawer_ids: List[str]):
+            nonlocal fts_delete_calls
+            fts_delete_calls += 1
+            await orig_del_fts(drawer_ids)
+
+        reg.delete_drawers_fts = tracked_del_fts  # type: ignore[method-assign]
+
+        col = VectorizeCollection(
+            vector_index=RecordingVec(),
+            ai_embedder=WorkersAIEmbedder(FakeWorkersAI()),
+            r2_storage=R2DrawerStorage(RecordingR2()),
+            d1_registry=reg,
+        )
+
+        ids = [f"d-{i:04d}" for i in range(1050)]
+        await col.a_delete(ids=ids)
+        assert r2_batches == [1000, 50]
+        assert vec_batches == [1000, 50]
+        assert fts_delete_calls == 1
+
+    asyncio.run(_test())
+
+
+def test_d1_kg_supersede_preserves_entity_metadata_and_normalizes_boundary():
+    async def _test():
+        db = FakeD1Database()
+        kg = D1KnowledgeGraph(db)
+
+        await kg.add_entity("Alice", entity_type="person", properties={"role": "staff"})
+        await kg.add_entity("V1", entity_type="service", properties={"tier": 1})
+        await kg.add_entity("V2", entity_type="service", properties={"tier": 2})
+        await kg.add_triple("Alice", "owns", "V1", valid_from="2026-01-01")
+
+        # Supersede with date-only boundary: must normalize to T00:00:00Z so
+        # as_of on the boundary date returns only the successor, and must not
+        # clobber Alice's or V2's existing type/properties.
+        await kg.supersede("Alice", "owns", "V1", "Alice", "owns", "V2", boundary="2026-06-01")
+
+        alice = await kg._first_raw("SELECT type, properties FROM entities WHERE id = ?", ["alice"])
+        v2 = await kg._first_raw("SELECT type, properties FROM entities WHERE id = ?", ["v2"])
+        assert alice == {"type": "person", "properties": '{"role": "staff"}'}
+        assert v2 == {"type": "service", "properties": '{"tier": 2}'}
+
+        at_boundary = await kg.query_entity("Alice", direction="outgoing", as_of="2026-06-01")
+        assert len(at_boundary) == 1
+        assert at_boundary[0]["object_name"] == "V2"
+        assert at_boundary[0]["valid_from"] == "2026-06-01T00:00:00Z"
+
+        before_boundary = await kg.query_entity("Alice", direction="outgoing", as_of="2026-05-31")
+        assert len(before_boundary) == 1
+        assert before_boundary[0]["object_name"] == "V1"
+
+        # Supersede with default boundary (None) produces a UTC timestamp
+        await kg.supersede("Alice", "owns", "V2", "Alice", "owns", "V3")
+        all_rows = await kg.query_entity("Alice", direction="outgoing")
+        v3_row = next(r for r in all_rows if r["object_name"] == "V3")
+        assert v3_row["valid_from"].endswith("Z")
+        assert "T" in v3_row["valid_from"]
+
+    asyncio.run(_test())

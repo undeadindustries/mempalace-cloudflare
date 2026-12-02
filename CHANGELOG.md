@@ -274,7 +274,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   at about a thousand rows a minute. `update()` with only `metadatas` now
   merges the JSON in one statement per row and leaves the FTS row alone
   (110k rows/s measured).
->>>>>>> ddd8f4181795ced60eca0efc79e3f3e8594eadcd
 
 ### Bug Fixes
 - **`mempalace sweep` and `mempalace sync` routed to the daemon no longer resolve

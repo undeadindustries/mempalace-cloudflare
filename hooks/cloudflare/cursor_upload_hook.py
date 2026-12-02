@@ -36,6 +36,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import ssl
 import subprocess
@@ -315,14 +316,17 @@ def install(config_file: Optional[str]) -> Path:
     Idempotent: re-running updates the copy and never duplicates an entry. The
     previous hooks.json is kept next to it as a timestamped backup.
     """
+    source = Path(__file__).resolve()
     destination = Path("~/.mempalace/hooks/cloudflare/cursor_upload_hook.py").expanduser()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(os.path.abspath(__file__), destination)
+    if source != destination.resolve():
+        shutil.copyfile(source, destination)
     destination.chmod(0o755)
 
-    command = f"python3 {destination}"
+    command = f"python3 {shlex.quote(str(destination))}"
     if config_file:
-        command += f" --config {Path(config_file).expanduser()}"
+        resolved_cfg = os.path.abspath(os.path.expanduser(config_file))
+        command += f" --config {shlex.quote(resolved_cfg)}"
 
     hooks_path = Path("~/.cursor/hooks.json").expanduser()
     document: Dict[str, Any] = {"version": 1, "hooks": {}}

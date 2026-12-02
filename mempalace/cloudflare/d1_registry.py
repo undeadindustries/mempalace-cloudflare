@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 _FTS_TOKEN_RE = re.compile(r"\b\w+\b")
+# Cloudflare D1 caps bound parameters at 100 per SQL statement.
+D1_MAX_BOUND_PARAMS = 100
 
 try:
     from .jsutil import bind_params
@@ -152,21 +154,27 @@ class D1DrawerRegistry:
         return self._format_drawer_row(row)
 
     async def get_drawers(self, drawer_ids: List[str]) -> List[Dict[str, Any]]:
-        """Fetch metadata for multiple drawers."""
+        """Fetch metadata for multiple drawers, chunked to D1's 100-param limit."""
         if not drawer_ids:
             return []
-        placeholders = ",".join(["?"] * len(drawer_ids))
-        sql = f"SELECT * FROM drawers WHERE id IN ({placeholders})"
-        rows = await self._query_raw(sql, drawer_ids)
-        return [self._format_drawer_row(r) for r in rows]
+        results: List[Dict[str, Any]] = []
+        for start in range(0, len(drawer_ids), D1_MAX_BOUND_PARAMS):
+            chunk = drawer_ids[start : start + D1_MAX_BOUND_PARAMS]
+            placeholders = ",".join(["?"] * len(chunk))
+            sql = f"SELECT * FROM drawers WHERE id IN ({placeholders})"
+            rows = await self._query_raw(sql, chunk)
+            results.extend(self._format_drawer_row(r) for r in rows)
+        return results
 
     async def delete_drawers(self, drawer_ids: List[str]) -> None:
-        """Remove drawers from the registry."""
+        """Remove drawers from the registry and FTS5 index in D1-safe chunks."""
         if not drawer_ids:
             return
-        placeholders = ",".join(["?"] * len(drawer_ids))
-        sql = f"DELETE FROM drawers WHERE id IN ({placeholders})"
-        await self._execute_raw(sql, drawer_ids)
+        for start in range(0, len(drawer_ids), D1_MAX_BOUND_PARAMS):
+            chunk = drawer_ids[start : start + D1_MAX_BOUND_PARAMS]
+            placeholders = ",".join(["?"] * len(chunk))
+            sql = f"DELETE FROM drawers WHERE id IN ({placeholders})"
+            await self._execute_raw(sql, chunk)
         await self.delete_drawers_fts(drawer_ids)
 
     async def upsert_drawer_fts(
@@ -182,18 +190,22 @@ class D1DrawerRegistry:
         try:
             await self._execute_raw(sql, [drawer_id, wing, room, content])
         except Exception:
-            logger.debug("Failed to insert into drawers_fts", exc_info=True)
+            logger.warning("Failed to insert drawer %s into drawers_fts", drawer_id, exc_info=True)
 
     async def delete_drawers_fts(self, drawer_ids: List[str]) -> None:
-        """Remove drawers from the FTS5 index."""
+        """Remove drawers from the FTS5 index in D1-safe chunks."""
         if not drawer_ids:
             return
-        placeholders = ",".join(["?"] * len(drawer_ids))
-        sql = f"DELETE FROM drawers_fts WHERE id IN ({placeholders})"
-        try:
-            await self._execute_raw(sql, drawer_ids)
-        except Exception:
-            logger.debug("Failed to delete from drawers_fts", exc_info=True)
+        for start in range(0, len(drawer_ids), D1_MAX_BOUND_PARAMS):
+            chunk = drawer_ids[start : start + D1_MAX_BOUND_PARAMS]
+            placeholders = ",".join(["?"] * len(chunk))
+            sql = f"DELETE FROM drawers_fts WHERE id IN ({placeholders})"
+            try:
+                await self._execute_raw(sql, chunk)
+            except Exception:
+                logger.warning(
+                    "Failed to delete %d drawers from drawers_fts", len(chunk), exc_info=True
+                )
 
     async def delete_drawer_fts(self, drawer_id: str) -> None:
         """Remove a single drawer from the FTS5 index."""

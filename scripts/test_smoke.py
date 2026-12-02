@@ -137,8 +137,11 @@ def main():
     assert status == 200, f"Expected 200, got {status}: {res}"
     tools = res.get("result", {}).get("tools", [])
     assert len(tools) >= 24, f"Expected >= 24 tools, got {len(tools)}"
-    hinted = [t["name"] for t in tools if t.get("readOnlyHint")]
-    assert len(hinted) == 14, f"Expected 14 readOnlyHint tools, got {len(hinted)}"
+    hinted = [t["name"] for t in tools if t.get("annotations", {}).get("readOnlyHint") is True]
+    assert all("readOnlyHint" not in t for t in tools), (
+        "readOnlyHint must live under annotations, not at top level"
+    )
+    assert len(hinted) == 14, f"Expected 14 annotations.readOnlyHint tools, got {len(hinted)}"
     assert "mempalace_memories_filed_away" not in hinted, (
         "mempalace_memories_filed_away unlinks checkpoint and must not declare readOnlyHint"
     )
@@ -147,6 +150,29 @@ def main():
     assert "keywords only" in search_desc
     assert len(search_desc) <= 200
     print(f"OK ({len(tools)} tools discovered, {len(hinted)} read-only hinted)")
+
+    print("Testing MCP tools/call with Sagittarius _call_id...", end=" ")
+    status, res = make_request(
+        f"{base_url}/mcp",
+        method="POST",
+        data={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mempalace_status",
+                "arguments": {"_call_id": "smoke_call_1"},
+            },
+        },
+        token=token,
+        extra_headers=access,
+    )
+    assert status == 200, f"Expected 200, got {status}: {res}"
+    result = res.get("result", {})
+    assert result.get("isError") is False, f"Expected isError=False, got {res}"
+    status_payload = json.loads(result["content"][0]["text"])
+    assert "total_drawers" in status_payload, f"Unexpected status payload: {status_payload}"
+    print(f"OK (total_drawers={status_payload['total_drawers']})")
 
     print("==> All smoke checks passed successfully!")
 

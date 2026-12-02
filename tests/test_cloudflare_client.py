@@ -307,3 +307,65 @@ def test_client_get_where_hydrates_content(monkeypatch):
     assert params["wing"] == "projects"
     assert res.ids == ["drawer-1"]
     assert res.documents == ["Verbatim Code Content in R2"]
+
+
+def test_client_mcp_call_raises_on_jsonrpc_and_tool_errors(monkeypatch):
+    backend = CloudflareRemoteBackend(options={"url": "http://mock-worker", "token": "test-token"})
+    col = backend.get_collection(palace=PalaceRef(id="test-palace"), collection_name="drawers")
+
+    monkeypatch.setattr(
+        col,
+        "_request",
+        lambda *a, **kw: {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": '{"error": "D1 write failed"}'}],
+                "isError": True,
+            },
+        },
+    )
+    with pytest.raises(RuntimeError, match="D1 write failed"):
+        col.upsert(documents=["doc"], ids=["id-1"], metadatas=[{"wing": "w", "room": "r"}])
+
+    monkeypatch.setattr(
+        col,
+        "_request",
+        lambda *a, **kw: {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {"code": -32602, "message": "Invalid params"},
+        },
+    )
+    with pytest.raises(RuntimeError, match="Invalid params"):
+        col.delete(ids=["id-1"])
+
+
+def test_client_get_paginates_past_worker_page_limit(monkeypatch):
+    backend = CloudflareRemoteBackend(options={"url": "http://mock-worker", "token": "test-token"})
+    col = backend.get_collection(palace=PalaceRef(id="test-palace"), collection_name="drawers")
+
+    all_rows = [
+        {"id": f"d-{i}", "content": f"body-{i}", "metadata": {"wing": "w", "room": "r"}}
+        for i in range(230)
+    ]
+    calls = []
+
+    def mock_request(method, path, data=None, params=None):
+        calls.append(dict(params or {}))
+        off = int(params["offset"])
+        lim = min(int(params["limit"]), 100)
+        return {"drawers": all_rows[off : off + lim]}
+
+    monkeypatch.setattr(col, "_request", mock_request)
+
+    full = col.get()
+    assert len(full.ids) == 230
+    assert full.ids[0] == "d-0" and full.ids[-1] == "d-229"
+    assert [(c["offset"], c["limit"]) for c in calls] == [(0, 100), (100, 100), (200, 100)]
+
+    calls.clear()
+    bounded = col.get(limit=150, offset=10)
+    assert len(bounded.ids) == 150
+    assert bounded.ids[0] == "d-10" and bounded.ids[-1] == "d-159"
+    assert [(c["offset"], c["limit"]) for c in calls] == [(10, 100), (110, 50)]
