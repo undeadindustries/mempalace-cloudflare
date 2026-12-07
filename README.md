@@ -26,7 +26,7 @@ The verbatim rule does not change. Drawers are stored exactly as written. Nothin
 | --- | --- | --- |
 | Drawer text (verbatim) | ChromaDB | R2 bucket `mempalace-drawers` |
 | Vector search | ChromaDB | Vectorize index `mempalace-index` (384 dimensions, cosine) |
-| Keyword ranking | SQLite BM25 | BM25 re-rank of Vectorize candidates, in the Worker |
+| Keyword and semantic search | ChromaDB plus SQLite BM25 | Vectorize ANN (top 50) unioned with D1 FTS5 trigram (top 50), then BM25 and cosine re-rank in the Worker |
 | Drawer registry and taxonomy | ChromaDB metadata | D1 database `mempalace-kg`, table `drawers` |
 | Knowledge graph | Local SQLite | D1 database `mempalace-kg`, tables `entities` and `triples` |
 | Embeddings | Local ONNX model | Workers AI |
@@ -50,7 +50,7 @@ Upstream's local MCP server has more tools. These are not in the Worker yet:
 - Hook settings and reconnect
 - Agent coordination (logstream events, tasks, artifacts, patches)
 
-The Worker also has REST routes: `/healthz` (no auth), `/api/status`, `/api/taxonomy`, `/api/search`, and `/api/drawers`.
+REST routes, all authenticated except `GET /healthz`: `/api/status`, `/api/taxonomy`, `/api/search`, `/api/drawers` (GET and POST), `/api/drawers/{id}` (GET and DELETE), `/api/drawers/batch` (POST, up to 100 drawers with precomputed 384-dim embeddings), `/api/transcripts` (POST, Cursor transcript upload), and `/api/backfill/fts` (POST). MCP is `POST /mcp` only. `GET` and `DELETE /mcp` return `405`.
 
 ### Deploy
 
@@ -240,16 +240,17 @@ Backups are completely optional and up to each user:
 
 ### Cost
 
-The fork is built to stay inside Cloudflare's free allowances for one person's use: Workers, Workers AI, D1, R2, and Vectorize. Free limits change, so check [Cloudflare's Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) against your own usage.
+A small palace can stay inside Cloudflare's free allowances for Workers, Workers AI, D1, R2, and Vectorize. A palace with hundreds of thousands of drawers does not. Vectorize stored dimensions, D1 storage, and Worker CPU time are the limits that force the Workers Paid plan. Check [Cloudflare's Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) against your own usage. Do not downgrade a palace that already exceeds those limits.
 
 ### Getting upstream fixes
 
-The fork is additive. All Cloudflare code is in new files, and no upstream engine file is changed:
+The fork is additive. Cloudflare code is in new files. A few upstream files also differ because the maintainers are carrying them until upstream merges them (open PRs for the Cursor hub and transcript parser, and the Sagittarius transcript parser in `mempalace/normalize.py`). `AGENTS.md` lists those files. The Cloudflare-only files are:
 
 - `mempalace/cloudflare/`: the Worker entrypoint and the Cloudflare adapters
 - `mempalace/backends/cloudflare_vectorize.py`: a backend registered through the upstream backend registry
 - `client/`: the `cloudflare-remote` client plugin
-- `migrations/`, `wrangler.toml.example`, `.env.example`, `scripts/cloudflare_bootstrap.sh`, `scripts/test_smoke.py`
+- `migrations/`, `wrangler.toml.example`, `.env.example`, `scripts/cloudflare_bootstrap.sh`, `scripts/test_smoke.py`, `scripts/import_local_palace.py`, `scripts/backfill_d1_fts.py`, `scripts/bge_small_onnx.py`
+- `hooks/cloudflare/` (Cursor transcript upload) and `hooks/sagittarius/` (local mine; the parser itself is the carried change in `mempalace/normalize.py`)
 - `tests/test_cloudflare_*.py`
 
 Three upstream files differ in the fork:
@@ -272,7 +273,7 @@ npx wrangler deploy
 
 If `README.md` conflicts, keep this block and take upstream's version of everything below it. If `.gitignore` conflicts, keep both upstream's lines and the fork block. If `AGENTS.md` conflicts, keep the fork's file.
 
-To confirm that the fork is still additive, run `git diff upstream/develop...main --stat`. It should list only the files above.
+To confirm that the fork is still additive, run `git diff upstream/develop...main --stat`. It should list the files above, the marked `README.md` and `.gitignore` blocks, `AGENTS.md`, and the carried upstream files named in `AGENTS.md`. Nothing else.
 
 One limit: Cloudflare's Python Workers bundle only the files in `mempalace/cloudflare/`. The Worker cannot import the upstream engine at runtime. The fork has its own copies of a few helpers, such as drawer and triple ID hashing and ISO date validation, and it has its own search ranking. Upstream fixes to the CLI, the hooks, and the backend contract reach you through the merge. Upstream fixes to those copied helpers or to upstream search ranking do not change the Worker automatically. After a merge, check the diff of `mempalace/ids.py`, `mempalace/knowledge_graph.py`, and `mempalace/searcher/`, and port relevant changes into `mempalace/cloudflare/`.
 
