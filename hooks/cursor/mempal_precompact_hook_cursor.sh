@@ -93,7 +93,7 @@ if "$MEMPAL_PYTHON_BIN" -m mempalace --version >/dev/null 2>&1; then
     if mempal_is_valid_transcript "$MEMPAL_TRANSCRIPT" \
         && [ -f "$MEMPAL_TRANSCRIPT" ]; then
         "$MEMPAL_PYTHON_BIN" -m mempalace mine \
-            "$(dirname "$MEMPAL_TRANSCRIPT")" --mode convos \
+            "$MEMPAL_TRANSCRIPT" --mode convos \
             --wing "$WING" \
             >> "$MEMPAL_CURSOR_LOG" 2>&1 || \
             mempal_log "preCompact" "$MEMPAL_CONV_ID" \

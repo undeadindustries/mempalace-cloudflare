@@ -28,13 +28,16 @@ class TestSaveHookAutoMines:
         )
         src = open(hook_path).read()
 
-        # The hook must drive the conversation mine off TRANSCRIPT_PATH,
-        # using `dirname` to derive the parent dir, and tagging it with
-        # `--mode convos` so the convo miner runs (not the projects miner).
+        # The hook must drive the conversation mine off the single TRANSCRIPT_PATH
+        # file (never `dirname "$TRANSCRIPT_PATH"`, which walks sibling/chunk files)
+        # and tag it with `--mode convos`.
         assert "TRANSCRIPT_PATH" in src, "hook must read transcript_path"
         assert "mempalace mine" in src, "hook must invoke `mempalace mine`"
-        assert 'dirname "$TRANSCRIPT_PATH"' in src, (
-            "hook must mine the transcript's parent directory"
+        assert 'mine "$TRANSCRIPT_PATH" --mode convos' in src, (
+            "hook must mine the single transcript file, not its parent directory"
+        )
+        assert 'dirname "$TRANSCRIPT_PATH"' not in src, (
+            "hook must never pass dirname of TRANSCRIPT_PATH to mempalace mine"
         )
         assert "--mode convos" in src, (
             "transcript mine must use --mode convos, not the projects miner"

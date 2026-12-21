@@ -89,39 +89,59 @@ class CloudflareVectorizeCollection:
         else:
             vectors = embeddings
 
-        # 2. Put verbatim drawer text in R2
-        r2_tasks = [self.r2.put_drawer(did, doc) for did, doc in zip(ids, documents)]
-        await asyncio.gather(*r2_tasks)
+        # 2. Put verbatim drawer text in R2 (bounded concurrency for Workers limits)
+        for start in range(0, len(ids), 20):
+            r2_tasks = [
+                self.r2.put_drawer(did, doc)
+                for did, doc in zip(ids[start : start + 20], documents[start : start + 20])
+            ]
+            await asyncio.gather(*r2_tasks)
 
         # 3. Upsert into D1 drawer registry and FTS5 index
-        d1_tasks = []
-        for did, doc, meta in zip(ids, documents, metas):
-            wing = str(meta.get("wing", "general"))
-            room = str(meta.get("room", "inbox"))
-            src = meta.get("source_file")
-            chash = hashlib.sha256(doc.encode("utf-8")).hexdigest()
-            r2_key = f"drawers/{did}.txt"
-            d1_tasks.append(
-                self.d1.upsert_drawer(
-                    drawer_id=did,
-                    wing=wing,
-                    room=room,
-                    r2_key=r2_key,
-                    content_hash=chash,
-                    metadata=meta,
-                    source_file=src,
-                )
-            )
-            if hasattr(self.d1, "upsert_drawer_fts"):
+        if hasattr(self.d1, "upsert_drawers_batch"):
+            d1_items = [
+                {
+                    "id": did,
+                    "wing": str(meta.get("wing", "general")),
+                    "room": str(meta.get("room", "inbox")),
+                    "r2_key": f"drawers/{did}.txt",
+                    "content_hash": hashlib.sha256(doc.encode("utf-8")).hexdigest(),
+                    "metadata": meta,
+                    "source_file": meta.get("source_file"),
+                    "content": doc,
+                }
+                for did, doc, meta in zip(ids, documents, metas)
+            ]
+            await self.d1.upsert_drawers_batch(d1_items)
+        else:
+            d1_tasks = []
+            for did, doc, meta in zip(ids, documents, metas):
+                wing = str(meta.get("wing", "general"))
+                room = str(meta.get("room", "inbox"))
+                src = meta.get("source_file")
+                chash = hashlib.sha256(doc.encode("utf-8")).hexdigest()
+                r2_key = f"drawers/{did}.txt"
                 d1_tasks.append(
-                    self.d1.upsert_drawer_fts(
+                    self.d1.upsert_drawer(
                         drawer_id=did,
                         wing=wing,
                         room=room,
-                        content=doc,
+                        r2_key=r2_key,
+                        content_hash=chash,
+                        metadata=meta,
+                        source_file=src,
                     )
                 )
-        await asyncio.gather(*d1_tasks)
+                if hasattr(self.d1, "upsert_drawer_fts"):
+                    d1_tasks.append(
+                        self.d1.upsert_drawer_fts(
+                            drawer_id=did,
+                            wing=wing,
+                            room=room,
+                            content=doc,
+                        )
+                    )
+            await asyncio.gather(*d1_tasks)
 
         # 4. Upsert into Cloudflare Vectorize (batch size <= 500)
         vectorize_vectors = []

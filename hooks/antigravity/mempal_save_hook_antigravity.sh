@@ -188,9 +188,8 @@ fi
 
 # ── Trigger save ─────────────────────────────────────────────────────
 WING=$(mempal_infer_wing "$WORKSPACE_PATH")
-TRANSCRIPT_DIR=$(dirname "$TRANSCRIPT_PATH")
 
-mempal_log "stop" "$CONVERSATION_ID" "TRIGGERING SAVE wing=$WING transcript_dir=$TRANSCRIPT_DIR"
+mempal_log "stop" "$CONVERSATION_ID" "TRIGGERING SAVE wing=$WING transcript=$TRANSCRIPT_PATH"
 
 # Drop the pending marker BEFORE spawning so a near-simultaneous fire
 # sees it. If the spawn fails, remove the marker so the next fire can
@@ -223,10 +222,13 @@ mempal_log "stop" "$CONVERSATION_ID" "TRIGGERING SAVE wing=$WING transcript_dir=
 # managed virtualenv) still hits a working mine. MEMPAL_PYTHON honours
 # user override; sees ``mempalace/__main__.py`` which dispatches to
 # ``mempalace.cli:main`` — identical to the console script.
-mempal_log "stop" "$CONVERSATION_ID" "spawning background mine wing=$WING transcript_dir=$TRANSCRIPT_DIR"
+#
+# Pass the single transcript file (never its parent directory): Antigravity
+# keeps 1,000+ chunk files alongside transcript.jsonl in .system_generated/logs.
+mempal_log "stop" "$CONVERSATION_ID" "spawning background mine wing=$WING transcript=$TRANSCRIPT_PATH"
 (
     if "$MEMPAL_PYTHON_BIN" -m mempalace --version >/dev/null 2>&1; then
-        "$MEMPAL_PYTHON_BIN" -m mempalace mine "$TRANSCRIPT_DIR" \
+        "$MEMPAL_PYTHON_BIN" -m mempalace mine "$TRANSCRIPT_PATH" \
             --mode convos \
             --wing "$WING" \
             >> "$MEMPAL_AGY_LOG" 2>&1 < /dev/null

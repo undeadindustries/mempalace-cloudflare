@@ -51,6 +51,7 @@ target/
 wrangler.toml
 .dev.vars*
 .wrangler/
+.sagittarius/
 !.env.example
 scripts/.fts_backfill_cursor*
 # END mempalace-cloudflare fork

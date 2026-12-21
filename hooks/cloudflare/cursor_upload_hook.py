@@ -54,7 +54,7 @@ DEFAULT_INTERVAL_SECONDS = 60.0
 PENDING_GRACE_SECONDS = 300.0
 REQUEST_TIMEOUT_SECONDS = 120
 MAX_ATTEMPTS = 3
-MAX_UPLOAD_ROUNDS = 50  # 50 * 100 chunks; guards against a server that never reaches 0
+MAX_UPLOAD_ROUNDS = 500  # 500 * 100 chunks; guarded by strict progress check
 MAX_TRANSCRIPT_BYTES = 25 * 1024 * 1024  # mirrors the Worker's limit
 FALLBACK_CA_BUNDLES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt")
 DEFAULT_WING = "cursor_session"
@@ -198,13 +198,20 @@ def upload_transcript(config: Dict[str, str], wing: str, transcript_path: str) -
         raise RuntimeError(f"transcript is {size} bytes, over the {MAX_TRANSCRIPT_BYTES} limit")
     text = Path(transcript_path).read_text(encoding="utf-8", errors="replace")
     totals = {"stored": 0, "already_filed": 0, "parsed_chunks": 0}
+    prev_remaining: Optional[int] = None
     for _ in range(MAX_UPLOAD_ROUNDS):
         result = post_transcript(config, wing, transcript_path, text)
         totals["stored"] += int(result.get("stored", 0))
         totals["already_filed"] = int(result.get("already_filed", 0))
         totals["parsed_chunks"] = int(result.get("parsed_chunks", 0))
-        if int(result.get("remaining", 0)) <= 0:
+        remaining = int(result.get("remaining", 0))
+        if remaining <= 0:
             return totals
+        if prev_remaining is not None and remaining >= prev_remaining:
+            raise RuntimeError(
+                f"upload made no progress: remaining stayed at {remaining} (previous {prev_remaining})"
+            )
+        prev_remaining = remaining
     raise RuntimeError(f"still chunks remaining after {MAX_UPLOAD_ROUNDS} rounds")
 
 

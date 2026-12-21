@@ -958,3 +958,111 @@ def test_mcp_call_tool_validates_schema_and_envelope():
         assert "Invalid value for parameter 'limit'" in err
 
     asyncio.run(_test())
+
+
+def test_mcp_diary_upstream_parameter_compatibility():
+    """mempalace_diary_read and mempalace_diary_write accept upstream wake-hook args."""
+
+    async def _test():
+        env = create_test_env(api_key="secret")
+        app = CloudflareMemPalaceApp(env=env)
+        headers = {b"authorization": b"Bearer secret"}
+
+        write_res = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_diary_write",
+                    "arguments": {
+                        "agent_name": "grok-build",
+                        "wing": "my_proj",
+                        "entry": "Finished migrating hooks to Cloudflare.",
+                        "topic": "hooks",
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert write_res["json"]["result"]["isError"] is False
+
+        read_res = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_diary_read",
+                    "arguments": {
+                        "agent_name": "grok-build",
+                        "wing": "my_proj",
+                        "last_n": 10,
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert read_res["json"]["result"]["isError"] is False
+        entries = json.loads(read_res["json"]["result"]["content"][0]["text"])
+        assert len(entries) == 1
+        assert entries[0]["wing"] == "my_proj"
+        assert entries[0]["metadata"]["agent"] == "grok-build"
+        assert entries[0]["content"] == "Finished migrating hooks to Cloudflare."
+
+        # >105 newer non-diary drawers in the same wing must not starve diary reads
+        tools = app._get_tools(env)
+        await tools.reg.upsert_drawers_batch(
+            [
+                {
+                    "id": f"sess-{i}",
+                    "wing": "my_proj",
+                    "room": "antigravity-sessions",
+                    "r2_key": f"drawers/sess-{i}.txt",
+                    "content_hash": f"hs-{i}",
+                    "metadata": {"wing": "my_proj", "room": "antigravity-sessions"},
+                    "source_file": "/a/transcript.jsonl",
+                    "content": f"newer transcript chunk {i}",
+                }
+                for i in range(106)
+            ]
+        )
+        # Bump created_at on non-diary rows so they sort strictly ahead of the diary row
+        await tools.reg._execute_raw(
+            "UPDATE drawers SET created_at = '2099-01-01 00:00:00' WHERE room = ?",
+            ["antigravity-sessions"],
+        )
+
+        read_after = await send_asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            body={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "mempalace_diary_read",
+                    "arguments": {
+                        "agent_name": "grok-build",
+                        "wing": "my_proj",
+                        "last_n": 10,
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert read_after["json"]["result"]["isError"] is False
+        entries_after = json.loads(read_after["json"]["result"]["content"][0]["text"])
+        assert len(entries_after) == 1
+        assert entries_after[0]["wing"] == "my_proj"
+        assert entries_after[0]["content"] == "Finished migrating hooks to Cloudflare."
+
+    asyncio.run(_test())
+

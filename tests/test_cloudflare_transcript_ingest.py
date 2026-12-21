@@ -169,3 +169,85 @@ def test_ingest_requires_bearer_token():
         assert res["status"] == 401
 
     asyncio.run(_test())
+
+
+def test_ingest_accepts_pre_extracted_messages_for_antigravity_and_is_idempotent():
+    async def _test():
+        env = create_test_env(api_key="secret")
+        app = CloudflareMemPalaceApp(env=env)
+        src = "/Users/u/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl"
+        payload = {
+            "wing": "sagittarius",
+            "source_file": src,
+            "harness": "antigravity",
+            "messages": [
+                {"role": "user", "text": "Investigate why macOS ran out of application memory"},
+                {"role": "assistant", "text": "The Antigravity hook was mining dirname."},
+            ],
+        }
+        first = await send_asgi_request(
+            app, "POST", "/api/transcripts", body=payload, headers=AUTH, env=env
+        )
+        assert first["status"] == 200
+        assert first["json"]["parsed_chunks"] == 1
+        assert first["json"]["stored"] == 1
+        assert first["json"]["remaining"] == 0
+
+        second = await send_asgi_request(
+            app, "POST", "/api/transcripts", body=payload, headers=AUTH, env=env
+        )
+        assert second["status"] == 200
+        assert second["json"]["stored"] == 0
+        assert second["json"]["already_filed"] == 1
+
+        got = await app._get_tools(env).tool_get_drawer(first["json"]["drawer_ids"][0])
+        assert got["metadata"]["room"] == "antigravity-sessions"
+        assert got["metadata"]["wing"] == "sagittarius"
+        assert "Investigate why macOS ran out of application memory" in got["content"]
+
+    asyncio.run(_test())
+
+
+def test_ingest_rejects_bad_harness_bad_messages_and_oversized_messages(monkeypatch):
+    async def _test():
+        env = create_test_env(api_key="secret")
+        app = CloudflareMemPalaceApp(env=env)
+
+        bad_harness = await send_asgi_request(
+            app,
+            "POST",
+            "/api/transcripts",
+            body={"wing": "w", "source_file": "s", "harness": "unknown", "messages": []},
+            headers=AUTH,
+            env=env,
+        )
+        assert bad_harness["status"] == 400
+
+        bad_msgs = await send_asgi_request(
+            app,
+            "POST",
+            "/api/transcripts",
+            body={"wing": "w", "source_file": "s", "messages": [{"role": "tool", "text": "x"}]},
+            headers=AUTH,
+            env=env,
+        )
+        assert bad_msgs["status"] == 400
+
+        monkeypatch.setattr("mempalace.cloudflare.tools.MAX_TRANSCRIPT_BYTES", 20)
+        too_big = await send_asgi_request(
+            app,
+            "POST",
+            "/api/transcripts",
+            body={
+                "wing": "w",
+                "source_file": "s",
+                "harness": "sagittarius",
+                "messages": [{"role": "user", "text": "x" * 50}],
+            },
+            headers=AUTH,
+            env=env,
+        )
+        assert too_big["status"] == 413
+
+    asyncio.run(_test())
+

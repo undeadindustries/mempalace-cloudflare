@@ -17,9 +17,9 @@ _FTS_TOKEN_RE = re.compile(r"\b\w+\b")
 D1_MAX_BOUND_PARAMS = 100
 
 try:
-    from .jsutil import bind_params
+    from .jsutil import as_js, bind_params
 except (ImportError, ValueError):
-    from jsutil import bind_params  # type: ignore
+    from jsutil import as_js, bind_params  # type: ignore
 
 
 def _to_py_dict(obj: Any) -> Any:
@@ -229,7 +229,7 @@ class D1DrawerRegistry:
                     if params:
                         stmt = bind_params(stmt, params)
                     prepared_stmts.append(stmt)
-                res = batch_fn(prepared_stmts)
+                res = batch_fn(as_js(prepared_stmts))
                 if hasattr(res, "__await__"):
                     res = await res
                 all_results.append(res)
@@ -238,6 +238,98 @@ class D1DrawerRegistry:
                     all_results.append(await self._execute_raw(sql, params))
 
         return all_results
+
+    async def get_existing_ids(self, drawer_ids: List[str]) -> set[str]:
+        """Return the subset of ``drawer_ids`` already present in ``drawers`` (PK lookup)."""
+        if not drawer_ids:
+            return set()
+        found: set[str] = set()
+        for start in range(0, len(drawer_ids), D1_MAX_BOUND_PARAMS):
+            chunk = drawer_ids[start : start + D1_MAX_BOUND_PARAMS]
+            placeholders = ",".join(["?"] * len(chunk))
+            rows = await self._query_raw(
+                f"SELECT id FROM drawers WHERE id IN ({placeholders})", chunk
+            )
+            for row in rows:
+                if row.get("id") is not None:
+                    found.add(str(row["id"]))
+        return found
+
+    async def upsert_drawers_batch(
+        self,
+        items: List[Dict[str, Any]],
+        *,
+        include_fts: bool = True,
+    ) -> None:
+        """Batch-upsert drawer registry rows and FTS5 entries without N full-table FTS scans.
+
+        ``drawers_fts.id`` is UNINDEXED, so deleting per-drawer on every insert
+        triggers N full-table scans (~250k rows each) and trips Cloudflare D1's
+        10-second resource-overload limit. Checking ``drawers`` by primary key
+        first skips the FTS delete completely for brand-new drawers and issues
+        one combined delete only for IDs that actually existed.
+        """
+        if not items:
+            return
+
+        deduped: Dict[str, Dict[str, Any]] = {}
+        for it in items:
+            did = str(it["id"])
+            if did in deduped:
+                del deduped[did]
+            deduped[did] = it
+        items = list(deduped.values())
+
+        existing_ids: set[str] = set()
+        if include_fts:
+            existing_ids = await self.get_existing_ids([str(it["id"]) for it in items])
+
+        upsert_sql = """
+            INSERT INTO drawers (id, wing, room, r2_key, content_hash, metadata_json, source_file)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                wing = excluded.wing,
+                room = excluded.room,
+                r2_key = excluded.r2_key,
+                content_hash = excluded.content_hash,
+                metadata_json = excluded.metadata_json,
+                source_file = excluded.source_file
+        """
+        drawer_stmts: List[tuple[str, List[Any]]] = [
+            (
+                upsert_sql,
+                [
+                    it["id"],
+                    it["wing"],
+                    it["room"],
+                    it["r2_key"],
+                    it["content_hash"],
+                    json.dumps(it.get("metadata") or {}),
+                    it.get("source_file"),
+                ],
+            )
+            for it in items
+        ]
+        await self._batch_execute(drawer_stmts)
+
+        if include_fts:
+            if existing_ids:
+                await self.delete_drawers_fts(list(existing_ids))
+            fts_stmts: List[tuple[str, List[Any]]] = [
+                (
+                    "INSERT INTO drawers_fts (id, wing, room, content) VALUES (?, ?, ?, ?)",
+                    [it["id"], it["wing"], it["room"], it["content"]],
+                )
+                for it in items
+            ]
+            try:
+                await self._batch_execute(fts_stmts)
+            except Exception:
+                logger.warning(
+                    "Failed to batch-insert %d drawers into drawers_fts",
+                    len(items),
+                    exc_info=True,
+                )
 
     async def batch_upsert_drawers_fts(
         self,
@@ -378,6 +470,22 @@ class D1DrawerRegistry:
         sql = f"SELECT * FROM drawers {where} ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         rows = await self._query_raw(sql, params)
+        return [self._format_drawer_row(r) for r in rows]
+
+    async def list_diary_drawers(
+        self,
+        wing: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """List diary drawers for a wing without letting non-diary rooms crowd them out."""
+        sql = r"""
+            SELECT * FROM drawers
+            WHERE wing = ? AND (room = 'diary' OR room LIKE 'diary\_%' ESCAPE '\')
+            ORDER BY created_at DESC
+            LIMIT ? OFFSET ?
+        """
+        rows = await self._query_raw(sql, [wing, limit, offset])
         return [self._format_drawer_row(r) for r in rows]
 
     async def list_wings(self) -> List[Dict[str, Any]]:

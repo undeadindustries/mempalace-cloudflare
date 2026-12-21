@@ -3,7 +3,7 @@
 Provides an ASGI 3.0 serverless entrypoint exposed via `workers.asgi`.
 Handles:
 - Bearer token authentication middleware
-- MCP Streamable HTTP protocol (POST /mcp) with 24 memory tools
+- MCP Streamable HTTP protocol (POST /mcp) with 25 memory tools
 - Direct REST endpoints for health, search, and drawer CRUD
 - Dynamic Cloudflare binding resolution (env.AI, env.VECTOR_INDEX, env.DB, env.BUCKET)
 """
@@ -247,6 +247,8 @@ class CloudflareMemPalaceApp:
                 wing=body_json.get("wing"),
                 source_file=body_json.get("source_file"),
                 transcript=body_json.get("transcript"),
+                messages=body_json.get("messages"),
+                harness=body_json.get("harness"),
             )
             status_code = res.pop("http_status", 400) if "error" in res else 200
             await self._send_json(send, status_code, res)

@@ -63,6 +63,30 @@ class MinedSetUnavailable(RuntimeError):
     """
 
 
+_FATAL_STORAGE_PHRASES = (
+    "hnsw segment writer",
+    "backfill request to compactor",
+    "failed to apply logs",
+    "database disk image is malformed",
+)
+
+
+def is_fatal_storage_error(exc: BaseException) -> bool:
+    """True when ``exc`` signals palace-wide storage/compactor corruption.
+
+    Per-file errors (missing file, bad encoding) should skip one file and
+    continue. Palace-wide errors (ChromaDB HNSW compactor InternalError,
+    malformed SQLite DB) fail on EVERY file and, if swallowed inside a
+    directory loop, trigger hundreds of Rust HNSW retries and Jetsam OOM.
+    """
+    if isinstance(exc, sqlite3.DatabaseError):
+        return True
+    if type(exc).__name__ == "InternalError":
+        return True
+    msg = str(exc).lower()
+    return any(phrase in msg for phrase in _FATAL_STORAGE_PHRASES)
+
+
 def _fast_collection_metadata(collection, keys, require_key=None):
     """Chroma's one-pass sqlite metadata stream, or ``None`` for other backends.
 
@@ -216,7 +240,9 @@ def file_already_mined(
                 break
             offset += len(ids)
         return False
-    except Exception:
+    except Exception as exc:
+        if is_fatal_storage_error(exc):
+            raise
         return False
 
 

@@ -1,4 +1,4 @@
-"""Cloudflare Worker MCP tools implementation (24 core memory tools).
+"""Cloudflare Worker MCP tools implementation (25 core memory tools).
 
 Exposes core MemPalace memory, drawer, hybrid search, taxonomy, and knowledge graph
 tools over the Model Context Protocol (MCP) Streamable HTTP transport.
@@ -56,10 +56,22 @@ HTTP_BAD_REQUEST = 400
 HTTP_PAYLOAD_TOO_LARGE = 413
 
 try:
-    from .transcripts import build_drawers, validate_wing
+    from .transcripts import (
+        build_drawers,
+        build_drawers_from_messages,
+        normalize_messages,
+        validate_harness,
+        validate_wing,
+    )
     from .workers_ai import EMBEDDING_DIMENSION
 except (ImportError, ValueError):
-    from transcripts import build_drawers, validate_wing  # type: ignore
+    from transcripts import (  # type: ignore
+        build_drawers,
+        build_drawers_from_messages,
+        normalize_messages,
+        validate_harness,
+        validate_wing,
+    )
     from workers_ai import EMBEDDING_DIMENSION  # type: ignore
 
 
@@ -193,6 +205,8 @@ class CloudflarePalaceTools:
 
         if name == "mempalace_search" and "limit" in args and "max_results" not in args:
             args["max_results"] = args.pop("limit")
+        if name == "mempalace_diary_read" and "last_n" in args and "limit" not in args:
+            args["limit"] = args.pop("last_n")
 
         unknown = [k for k in args if k not in schema_props]
         if unknown:
@@ -473,12 +487,27 @@ class CloudflarePalaceTools:
                     "type": "object",
                     "properties": {
                         "content": {"type": "string", "description": "Diary entry content"},
+                        "entry": {
+                            "type": "string",
+                            "description": "Alias for content (upstream compatibility)",
+                        },
                         "day": {
                             "type": "string",
                             "description": "Day in YYYY-MM-DD format (optional)",
                         },
+                        "agent_name": {
+                            "type": "string",
+                            "description": "Agent name (optional)",
+                        },
+                        "wing": {
+                            "type": "string",
+                            "description": "Target wing (optional; defaults to system)",
+                        },
+                        "topic": {
+                            "type": "string",
+                            "description": "Topic tag (optional)",
+                        },
                     },
-                    "required": ["content"],
                 },
                 "handler": self.tool_diary_write,
             },
@@ -489,7 +518,19 @@ class CloudflarePalaceTools:
                     "properties": {
                         "limit": {
                             "type": "integer",
-                            "description": "Number of recent days (default: 7)",
+                            "description": "Number of recent entries/days (default: 7)",
+                        },
+                        "last_n": {
+                            "type": "integer",
+                            "description": "Alias for limit (upstream compatibility)",
+                        },
+                        "agent_name": {
+                            "type": "string",
+                            "description": "Optional agent name filter",
+                        },
+                        "wing": {
+                            "type": "string",
+                            "description": "Optional wing to read diary entries from",
                         },
                     },
                 },
@@ -736,16 +777,22 @@ class CloudflarePalaceTools:
         }
 
     async def tool_ingest_transcript(
-        self, wing: object, source_file: object, transcript: object
+        self,
+        wing: object,
+        source_file: object,
+        transcript: object = None,
+        messages: object = None,
+        harness: object = None,
     ) -> Dict[str, Any]:
-        """File a Cursor transcript as verbatim drawers, skipping what is already filed.
+        """File an agent transcript as verbatim drawers, skipping what is already filed.
 
-        Why it works this way: the uploading hook cannot know which exchanges
-        the palace already holds, and transcripts only ever grow. Ids are
-        derived from position and content, so re-uploading the whole file is
-        safe and only new exchanges cost embeddings. The per-request cap keeps
-        one call inside the Worker subrequest limit; ``remaining`` tells the
-        caller to repeat the identical request until it reaches 0.
+        Accepts either pre-extracted verbatim ``messages`` (preferred for large
+        sessions like 50 MB Antigravity transcripts) or a raw ``transcript``
+        JSONL string (backward-compatible with older clients). Ids are derived
+        from position and content, so re-uploading is safe and only new
+        exchanges cost embeddings. The per-request cap keeps one call inside
+        the Worker subrequest limit; ``remaining`` tells the caller to repeat
+        the identical request until it reaches 0.
 
         Failure model: R2, D1 and Vectorize writes happen inside one
         ``tool_add_drawers`` call. If it raises, nothing is reported as stored
@@ -756,23 +803,46 @@ class CloudflarePalaceTools:
         problem = validate_wing(wing)
         if problem:
             return {"error": problem, "http_status": HTTP_BAD_REQUEST}
+        harness_problem = validate_harness(harness)
+        if harness_problem:
+            return {"error": harness_problem, "http_status": HTTP_BAD_REQUEST}
         if not isinstance(source_file, str) or not source_file:
             return {
                 "error": "source_file must be a non-empty string",
                 "http_status": HTTP_BAD_REQUEST,
             }
-        if not isinstance(transcript, str) or not transcript:
-            return {
-                "error": "transcript must be a non-empty string",
-                "http_status": HTTP_BAD_REQUEST,
-            }
-        if len(transcript.encode("utf-8")) > MAX_TRANSCRIPT_BYTES:
-            return {
-                "error": f"transcript exceeds {MAX_TRANSCRIPT_BYTES} bytes",
-                "http_status": HTTP_PAYLOAD_TOO_LARGE,
-            }
 
-        drawers = build_drawers(str(wing), source_file, transcript)
+        harness_name = str(harness) if isinstance(harness, str) else None
+
+        if messages is not None:
+            parsed_messages, msg_err = normalize_messages(messages)
+            if msg_err:
+                return {"error": msg_err, "http_status": HTTP_BAD_REQUEST}
+            total_bytes = sum(len(body.encode("utf-8")) for _, body in parsed_messages)
+            if total_bytes > MAX_TRANSCRIPT_BYTES:
+                return {
+                    "error": f"messages exceed {MAX_TRANSCRIPT_BYTES} bytes",
+                    "http_status": HTTP_PAYLOAD_TOO_LARGE,
+                }
+            drawers = build_drawers_from_messages(
+                str(wing),
+                source_file,
+                parsed_messages,
+                harness=harness_name,
+            )
+        else:
+            if not isinstance(transcript, str) or not transcript:
+                return {
+                    "error": "transcript must be a non-empty string",
+                    "http_status": HTTP_BAD_REQUEST,
+                }
+            if len(transcript.encode("utf-8")) > MAX_TRANSCRIPT_BYTES:
+                return {
+                    "error": f"transcript exceeds {MAX_TRANSCRIPT_BYTES} bytes",
+                    "http_status": HTTP_PAYLOAD_TOO_LARGE,
+                }
+            drawers = build_drawers(str(wing), source_file, transcript, harness=harness_name)
+
         filed_ids = await self._existing_drawer_ids([d["id"] for d in drawers])
         pending = [d for d in drawers if d["id"] not in filed_ids]
         batch = pending[:MAX_NEW_CHUNKS_PER_REQUEST]
@@ -888,13 +958,68 @@ class CloudflarePalaceTools:
             await self.col.a_delete(ids=ids)
         return {"source_file": source_file, "deleted_count": len(ids), "deleted_ids": ids}
 
-    async def tool_diary_write(self, content: str, day: Optional[str] = None) -> Dict[str, Any]:
+    async def tool_diary_write(
+        self,
+        content: Optional[str] = None,
+        day: Optional[str] = None,
+        entry: Optional[str] = None,
+        agent_name: Optional[str] = None,
+        wing: Optional[str] = None,
+        topic: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body = entry if entry is not None else content
+        if not isinstance(body, str) or not body:
+            return {"error": "content or entry is required"}
         d = day or datetime.now().strftime("%Y-%m-%d")
-        return await self.tool_add_drawer(wing="system", room=f"diary_{d}", content=content)
+        target_wing = wing or "system"
+        room = f"diary_{d}"
+        did = make_drawer_id_from_content(target_wing, room, body)
+        meta: Dict[str, Any] = {
+            "wing": target_wing,
+            "room": room,
+            "authored_at": datetime.now().isoformat(),
+        }
+        if agent_name:
+            meta["agent"] = agent_name.lower()
+        if topic:
+            meta["topic"] = topic
+        await self.col.a_upsert(documents=[body], ids=[did], metadatas=[meta])
+        return {"drawer_id": did, "wing": target_wing, "room": room, "status": "stored"}
 
-    async def tool_diary_read(self, limit: int = 7) -> List[Dict[str, Any]]:
-        drawers = await self.reg.list_drawers(wing="system", limit=limit)
-        return [d for d in drawers if str(d.get("room", "")).startswith("diary_")]
+    async def tool_diary_read(
+        self,
+        limit: int = 7,
+        last_n: Optional[int] = None,
+        agent_name: Optional[str] = None,
+        wing: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        count = max(1, min(int(last_n if last_n is not None else limit), MAX_PAGE_LIMIT))
+        target_wing = wing or "system"
+        fetch_limit = MAX_PAGE_LIMIT if agent_name else count
+        if hasattr(self.reg, "list_diary_drawers"):
+            diary_drawers = await self.reg.list_diary_drawers(wing=target_wing, limit=fetch_limit)
+        else:
+            drawers = await self.reg.list_drawers(wing=target_wing, limit=MAX_PAGE_LIMIT)
+            diary_drawers = [
+                d
+                for d in drawers
+                if str(d.get("room", "")) == "diary" or str(d.get("room", "")).startswith("diary_")
+            ]
+        if agent_name:
+            wanted = agent_name.lower()
+            tagged = [
+                d
+                for d in diary_drawers
+                if str((d.get("metadata") or {}).get("agent", "")).lower() == wanted
+            ]
+            if tagged:
+                diary_drawers = tagged
+        selected = diary_drawers[:count]
+        if selected and self.r2 is not None:
+            docs_map = await self.r2.get_drawers([d["id"] for d in selected])
+            for d in selected:
+                d["content"] = docs_map.get(d["id"], "")
+        return selected
 
     async def tool_memories_filed_away(self) -> Dict[str, Any]:
         drawers = await self.reg.list_drawers(limit=10)

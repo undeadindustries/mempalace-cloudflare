@@ -203,7 +203,7 @@ You can configure the connection via `~/.mempalace/config.json`:
 }
 ```
 
-*Note on hooks and mining:* `cloudflare-remote` is for direct CLI queries and reads; do not use it as the target for `mempalace mine` (its filtered `get()` only supports `wing` and `room`, not `source_file`). To capture Cursor transcripts directly into Cloudflare without a local palace install, install `hooks/cloudflare/cursor_upload_hook.py --install`, which uploads transcripts straight to `POST /api/transcripts`.
+*Note on hooks and mining:* `cloudflare-remote` is for direct CLI queries and reads; do not use it as the target for `mempalace mine` (its filtered `get()` only supports `wing` and `room`, not `source_file`). To capture transcripts from Antigravity, Sagittarius, Grok Build (Cursor), or Claude Code directly into Cloudflare without a local ChromaDB install (and disable legacy local hooks), run `python3 hooks/cloudflare/upload_hook.py --install --harness all`, which extracts verbatim prose locally and uploads to `POST /api/transcripts`.
 
 Alternatively, you can provide the credentials via environment variables:
 
@@ -250,7 +250,7 @@ The fork is additive. Cloudflare code is in new files. A few upstream files also
 - `mempalace/backends/cloudflare_vectorize.py`: a backend registered through the upstream backend registry
 - `client/`: the `cloudflare-remote` client plugin
 - `migrations/`, `wrangler.toml.example`, `.env.example`, `scripts/cloudflare_bootstrap.sh`, `scripts/test_smoke.py`, `scripts/import_local_palace.py`, `scripts/backfill_d1_fts.py`, `scripts/bge_small_onnx.py`
-- `hooks/cloudflare/` (Cursor transcript upload) and `hooks/sagittarius/` (local mine; the parser itself is the carried change in `mempalace/normalize.py`)
+- `hooks/cloudflare/` (unified Cloudflare transcript upload & wake hooks for Antigravity, Sagittarius, Grok Build/Cursor, and Claude Code) and `hooks/sagittarius/` (local mine; the parser itself is the carried change in `mempalace/normalize.py`)
 - `tests/test_cloudflare_*.py`
 
 Three upstream files differ in the fork:

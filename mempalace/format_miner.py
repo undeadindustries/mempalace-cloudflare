@@ -75,6 +75,7 @@ from .palace import (
     _validate_palace_fts5_after_mine,
     file_already_mined,
     get_collection,
+    is_fatal_storage_error,
     mine_lock,
     mine_yield_point,
 )
@@ -584,8 +585,16 @@ def _register_file(collection, source_file: str, wing: str, agent: str) -> None:
                 }
             ],
         )
-    except Exception:
+    except Exception as exc:
+        if is_fatal_storage_error(exc):
+            raise
         logger.debug("Sentinel write failed for %s", source_file, exc_info=True)
+
+
+def _raise_if_fatal_storage_error(exc: BaseException) -> None:
+    """Re-raise palace-wide storage/compactor corruption without adding loop complexity."""
+    if is_fatal_storage_error(exc):
+        raise exc
 
 
 def _file_chunks_locked(
@@ -646,8 +655,22 @@ def _file_chunks_locked(
 
         try:
             collection.delete(where={"source_file": source_file})
-        except Exception:
+        except Exception as exc:
+            if is_fatal_storage_error(exc):
+                print(
+                    f"  ! [abort] fatal palace storage error while purging {source_file!r}: "
+                    f"{exc!r}. Run `mempalace repair` (or switch to Cloudflare backend).",
+                    file=sys.stderr,
+                )
+                raise
+            print(
+                f"  ! [skip] stale-drawer purge failed for {source_file!r} "
+                f"({exc!r}); leaving existing drawers untouched, will retry "
+                f"on the next mine",
+                file=sys.stderr,
+            )
             logger.debug("Stale-drawer purge failed for %s", source_file, exc_info=True)
+            return 0, True
 
         filed_at = datetime.now().isoformat()
         for batch_start in range(0, len(chunks), DRAWER_UPSERT_BATCH_SIZE):
@@ -924,6 +947,7 @@ def mine_formats(
                 if limit > 0 and files_mined >= limit:
                     break
             except Exception as exc:
+                _raise_if_fatal_storage_error(exc)
                 # Log and continue — one malformed file shouldn't kill the
                 # whole mine. Mirrors miner.py's per-file recovery.
                 files_errored += 1
@@ -958,6 +982,7 @@ def mine_formats(
             f"\n  Mine aborted by exception ({type(exc).__name__}: {str(exc)[:120]})",
             file=sys.stderr,
         )
+        _raise_if_fatal_storage_error(exc)
     else:
         # All files processed without interruption — compute cross-wing topic
         # tunnels linking this wing to others that share confirmed topics.

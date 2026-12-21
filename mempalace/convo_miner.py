@@ -39,6 +39,7 @@ from .palace import (
     _validate_palace_fts5_after_mine,
     file_already_mined,
     get_collection,
+    is_fatal_storage_error,
     mine_lock,
     mine_palace_lock,
     mine_yield_point,
@@ -723,6 +724,13 @@ def _file_chunks_locked(
             if delete_ids:
                 collection.delete(ids=delete_ids)
         except Exception as exc:
+            if is_fatal_storage_error(exc):
+                print(
+                    f"  ! [abort] fatal palace storage error while purging {source_file!r}: "
+                    f"{exc!r}. Run `mempalace repair` (or switch to Cloudflare backend).",
+                    file=sys.stderr,
+                )
+                raise
             print(
                 f"  ! [skip] stale-drawer purge failed for {source_file!r} "
                 f"({exc!r}); leaving existing drawers untouched, will retry "

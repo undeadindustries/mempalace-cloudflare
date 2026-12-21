@@ -737,3 +737,161 @@ def test_d1_kg_supersede_preserves_entity_metadata_and_normalizes_boundary():
         assert "T" in v3_row["valid_from"]
 
     asyncio.run(_test())
+
+
+def test_upsert_drawers_batch_skips_fts_delete_for_new_drawers():
+    """New drawer batches must not run N full-table DELETE FROM drawers_fts scans."""
+
+    async def _test():
+        db = FakeD1Database()
+        reg = D1DrawerRegistry(db)
+        fts_deleted_batches: List[List[str]] = []
+        orig_del = reg.delete_drawers_fts
+
+        async def track_del(drawer_ids: List[str]):
+            fts_deleted_batches.append(list(drawer_ids))
+            await orig_del(drawer_ids)
+
+        reg.delete_drawers_fts = track_del  # type: ignore[method-assign]
+
+        new_items = [
+            {
+                "id": f"new-{i}",
+                "wing": "proj",
+                "room": "antigravity-sessions",
+                "r2_key": f"drawers/new-{i}.txt",
+                "content_hash": f"h-{i}",
+                "metadata": {"wing": "proj", "room": "antigravity-sessions"},
+                "source_file": "/a/transcript.jsonl",
+                "content": f"verbatim message number {i} for fts search",
+            }
+            for i in range(10)
+        ]
+        await reg.upsert_drawers_batch(new_items)
+        # Zero FTS deletes for brand-new drawers!
+        assert fts_deleted_batches == []
+        assert await reg.count() == 10
+        assert len(await reg.search_fts("verbatim message")) == 10
+
+        # Updating 2 existing + 1 brand-new deletes ONLY the 2 pre-existing IDs in one batch
+        mixed = [
+            dict(new_items[0], content="updated verbatim message zero"),
+            dict(new_items[1], content="updated verbatim message one"),
+            {
+                "id": "new-10",
+                "wing": "proj",
+                "room": "antigravity-sessions",
+                "r2_key": "drawers/new-10.txt",
+                "content_hash": "h-10",
+                "metadata": {"wing": "proj", "room": "antigravity-sessions"},
+                "source_file": "/a/transcript.jsonl",
+                "content": "brand new message ten",
+            },
+        ]
+        await reg.upsert_drawers_batch(mixed)
+        assert len(fts_deleted_batches) == 1
+        assert set(fts_deleted_batches[0]) == {"new-0", "new-1"}
+        assert await reg.count() == 11
+
+    asyncio.run(_test())
+
+
+def test_upsert_drawers_batch_deduplicates_duplicate_ids_last_write_wins():
+    """Duplicate drawer IDs in one batch must not insert duplicate drawers_fts rows."""
+
+    async def _test():
+        db = FakeD1Database()
+        reg = D1DrawerRegistry(db)
+        items = [
+            {
+                "id": "dup-1",
+                "wing": "proj",
+                "room": "antigravity-sessions",
+                "r2_key": "drawers/dup-1.txt",
+                "content_hash": "h-old",
+                "metadata": {"wing": "proj", "room": "antigravity-sessions"},
+                "source_file": "/a/t.jsonl",
+                "content": "first draft content",
+            },
+            {
+                "id": "dup-1",
+                "wing": "proj",
+                "room": "antigravity-sessions",
+                "r2_key": "drawers/dup-1.txt",
+                "content_hash": "h-new",
+                "metadata": {"wing": "proj", "room": "antigravity-sessions"},
+                "source_file": "/a/t.jsonl",
+                "content": "final winning content",
+            },
+        ]
+        await reg.upsert_drawers_batch(items)
+        assert await reg.count() == 1
+        stored = await reg.get_drawer("dup-1")
+        assert stored is not None
+        assert stored["content_hash"] == "h-new"
+        fts_row = await reg._first_raw(
+            "SELECT COUNT(*) as c FROM drawers_fts WHERE id = ?", ["dup-1"]
+        )
+        assert fts_row is not None and fts_row["c"] == 1
+        hits = await reg.search_fts("final winning content")
+        assert len(hits) == 1
+        assert hits[0]["id"] == "dup-1"
+
+    asyncio.run(_test())
+
+
+def test_list_diary_drawers_matches_exact_and_dated_diary_rooms_only():
+    """list_diary_drawers must ignore non-diary rooms and prefix collisions like diaryfoo."""
+
+    async def _test():
+        db = FakeD1Database()
+        reg = D1DrawerRegistry(db)
+        await reg.upsert_drawers_batch(
+            [
+                {
+                    "id": "d-exact",
+                    "wing": "proj",
+                    "room": "diary",
+                    "r2_key": "drawers/d-exact.txt",
+                    "content_hash": "h1",
+                    "metadata": {"wing": "proj", "room": "diary"},
+                    "source_file": None,
+                    "content": "exact diary room",
+                },
+                {
+                    "id": "d-dated",
+                    "wing": "proj",
+                    "room": "diary_2026-12-21",
+                    "r2_key": "drawers/d-dated.txt",
+                    "content_hash": "h2",
+                    "metadata": {"wing": "proj", "room": "diary_2026-12-21"},
+                    "source_file": None,
+                    "content": "dated diary room",
+                },
+                {
+                    "id": "not-diary-prefix",
+                    "wing": "proj",
+                    "room": "diaryfoo",
+                    "r2_key": "drawers/not-diary-prefix.txt",
+                    "content_hash": "h3",
+                    "metadata": {"wing": "proj", "room": "diaryfoo"},
+                    "source_file": None,
+                    "content": "should not match",
+                },
+                {
+                    "id": "session-chunk",
+                    "wing": "proj",
+                    "room": "antigravity-sessions",
+                    "r2_key": "drawers/session-chunk.txt",
+                    "content_hash": "h4",
+                    "metadata": {"wing": "proj", "room": "antigravity-sessions"},
+                    "source_file": "/a/t.jsonl",
+                    "content": "session transcript",
+                },
+            ]
+        )
+        diary = await reg.list_diary_drawers(wing="proj", limit=10)
+        assert {d["id"] for d in diary} == {"d-exact", "d-dated"}
+
+    asyncio.run(_test())
+

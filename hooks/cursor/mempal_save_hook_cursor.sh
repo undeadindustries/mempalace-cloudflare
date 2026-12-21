@@ -214,7 +214,7 @@ if "$MEMPAL_PYTHON_BIN" -m mempalace --version >/dev/null 2>&1; then
         mempal_log "stop" "$MEMPAL_CONV_ID" \
             "spawning background mine wing=$WING"
         ( "$MEMPAL_PYTHON_BIN" -m mempalace mine \
-            "$(dirname "$MEMPAL_TRANSCRIPT")" --mode convos \
+            "$MEMPAL_TRANSCRIPT" --mode convos \
             --wing "$WING" \
             >> "$MEMPAL_CURSOR_LOG" 2>&1 ) &
     elif [ -n "$MEMPAL_TRANSCRIPT" ]; then

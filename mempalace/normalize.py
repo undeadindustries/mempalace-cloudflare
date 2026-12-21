@@ -281,6 +281,10 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
     if normalized:
         return [normalized]
 
+    normalized = _try_antigravity_jsonl(content)
+    if normalized:
+        return [normalized]
+
     normalized = _try_pi_jsonl(content)
     if normalized:
         return [normalized]
@@ -636,6 +640,44 @@ def _try_sagittarius_jsonl(content: str) -> Optional[str]:
             messages.append(("assistant", joined))
 
     if len(messages) >= 2 and has_session_header:
+        return _messages_to_transcript(messages)
+    return None
+
+
+def _try_antigravity_jsonl(content: str) -> Optional[str]:
+    """Antigravity IDE transcripts (~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl).
+
+    Step records carry ``source`` and ``type``:
+    - ``USER_EXPLICIT`` / ``USER_INPUT`` holds user prose in ``content``.
+    - ``MODEL`` / ``PLANNER_RESPONSE`` holds assistant prose in ``content``
+      (skipping ``thinking`` and ``tool_calls``).
+    - ``MODEL`` / ``GENERIC`` (tool outputs) and ``SYSTEM`` / ``*`` are skipped.
+    """
+    lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
+    messages = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        source = entry.get("source")
+        step_type = entry.get("type")
+        if source == "USER_EXPLICIT" and step_type == "USER_INPUT":
+            text = entry.get("content")
+            if isinstance(text, str) and text.strip():
+                messages.append(("user", text.strip()))
+        elif source == "MODEL" and step_type == "PLANNER_RESPONSE":
+            text = entry.get("content")
+            if isinstance(text, str) and text.strip():
+                if messages and messages[-1][0] == "assistant":
+                    prev_role, prev_text = messages[-1]
+                    messages[-1] = (prev_role, prev_text + "\n" + text.strip())
+                else:
+                    messages.append(("assistant", text.strip()))
+
+    if len(messages) >= 2:
         return _messages_to_transcript(messages)
     return None
 

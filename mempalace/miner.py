@@ -34,6 +34,7 @@ from .palace import (
     file_already_mined,
     get_closets_collection,
     get_collection,
+    is_fatal_storage_error,
     mine_lock,
     mine_palace_lock,
     mine_yield_point,
@@ -1940,6 +1941,13 @@ def process_file(
         try:
             collection.delete(where={"source_file": source_file})
         except Exception as exc:
+            if is_fatal_storage_error(exc):
+                print(
+                    f"  ! [abort] fatal palace storage error while purging {source_file!r}: "
+                    f"{exc!r}. Run `mempalace repair` (or switch to Cloudflare backend).",
+                    file=sys.stderr,
+                )
+                raise
             print(
                 f"  ! [skip] {filepath.name[:50]:50} stale-drawer purge failed "
                 f"({exc!r}); leaving existing drawers untouched, will retry "

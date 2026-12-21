@@ -105,7 +105,7 @@ python.org macOS Python has no CA bundle. Set `SSL_CERT_FILE` from certifi, as t
 | Drawer write / delete ordering | `vectorize_collection.py` (Vectorize, then D1, then R2 on delete) |
 | Knowledge graph | `mempalace/cloudflare/d1_kg.py` |
 | CLI remote backend | `client/mempalace_cloudflare_remote.py` |
-| Cursor capture | `hooks/cloudflare/cursor_upload_hook.py` and `POST /api/transcripts` |
+| Transcript capture | `hooks/cloudflare/upload_hook.py` (`cursor_upload_hook.py` legacy shim) and `POST /api/transcripts` |
 | Tests | `tests/test_cloudflare_*.py`, mirroring the module under test |
 
 The Worker exposes 25 tools: status, list wings/rooms, taxonomy, AAAK spec, search, check duplicate, add drawer, checkpoint, get/list/update/delete drawers, delete by source, diary read/write, memories filed away, and the six `kg_*` tools. 14 of those set `annotations.readOnlyHint`. `mempalace_memories_filed_away` is not one of them: it unlinks checkpoint ack state. Upstream has more tools (mine, sync, tunnels, hallways, mesh, logstream). Those are not in the Worker.
@@ -128,7 +128,7 @@ These live on the maintainers' machines, not in the repo. Use them when present.
 
 ## Architectural Decisions
 
-1. **Additive fork.** Cloudflare code is new files. Success test: `git diff upstream/develop...main --stat`. Carried until upstream merges them: PRs [#2538](https://github.com/MemPalace/mempalace/pull/2538), [#2539](https://github.com/MemPalace/mempalace/pull/2539), [#2540](https://github.com/MemPalace/mempalace/pull/2540) (`normalize.py`, `daemon.py`, `hub_bootstrap.py`, `mcp_proxy.py`, `mcp_server/_guards.py`, `hooks/cursor/`, tests) and the Sagittarius parser in `normalize.py` (decision 15).
+1. **Additive fork.** Cloudflare code is new files. Success test: `git diff upstream/develop...main --stat`. Carried until upstream merges them: PRs [#2538](https://github.com/MemPalace/mempalace/pull/2538), [#2539](https://github.com/MemPalace/mempalace/pull/2539), [#2540](https://github.com/MemPalace/mempalace/pull/2540) (`normalize.py`, `daemon.py`, `hub_bootstrap.py`, `mcp_proxy.py`, `mcp_server/_guards.py`, `hooks/cursor/`, tests), the Sagittarius and Antigravity parsers in `normalize.py`, single-file transcript mining in `hooks/antigravity/`, `hooks/cursor/`, and `hooks/mempal_*.sh`, and the fatal storage/HNSW compactor circuit-breaker in `palace/mined.py`, `convo_miner.py`, `miner.py`, and `format_miner.py`.
 2. **Primitive mapping.** Vectorize replaces ChromaDB vectors. D1 replaces the SQLite knowledge graph and the drawer registry. Workers AI `@cf/baai/bge-small-en-v1.5` (384-dim) embeds. R2 stores verbatim bodies.
 3. **Auth before routing.** Bearer middleware wraps the ASGI app. MCP is Streamable HTTP, JSON responses only, protocol versions in the Commands section.
 4. **Marked upstream edits.** `README.md` fork block (`<!-- BEGIN mempalace-cloudflare fork section -->`). `.gitignore` fork block. `AGENTS.md` replaces upstream's symlink to `CLAUDE.md`. On conflict, keep the fork block.
@@ -143,23 +143,24 @@ These live on the maintainers' machines, not in the repo. Use them when present.
 13. **Local bge-small import.** `POST /api/drawers/batch` takes up to 100 drawers with precomputed 384-dim embeddings. Vectorize ids longer than 64 bytes are sha256 keys. The original id stays on the vector metadata and in D1. Bindings need `pyodide.ffi.to_js` (`jsutil.as_js`).
 14. **FTS5 trigram candidate union.** Vectorize top 50 union D1 FTS top 50, then BM25 plus cosine. Lexical-only hits impute similarity as `norm * 0.7`. This is what makes exact code and hex tokens recall.
 15. **Sagittarius hooks are local mine.** `hooks/sagittarius/` plus `_try_sagittarius_jsonl` in `normalize.py`. The parser is a carried upstream change. The hooks do not upload to Cloudflare.
-16. **Cursor capture is `POST /api/transcripts`.** `hooks/cloudflare/cursor_upload_hook.py` (stdlib only) posts the raw transcript. The Worker chunks at 800 characters per exchange, room `cursor-sessions`, ids from `(wing, source_file, chunk_index, content)`. At most 100 new chunks per request, then `remaining`. The hook repeats until `remaining` is 0. Fail-open (`{}`), 60s debounce with a trailing edge, log `~/.mempalace/hook_state/cloudflare_upload.log`. The route is REST, not an MCP tool.
+16. **Multi-harness capture is `POST /api/transcripts`.** `hooks/cloudflare/upload_hook.py` (stdlib only, zero ChromaDB) supports Antigravity, Sagittarius, Grok Build (formerly Cursor), and Claude Code. It streams only the single transcript file, extracts verbatim user/assistant prose locally (shrinking 50 MB Antigravity tool-dump logs to ~1.5 MB), and POSTs `messages` (or legacy raw `transcript` via `cursor_upload_hook.py`) with `harness`. The Worker chunks at 800 characters per exchange (`cursor-sessions` for Grok/Cursor so existing drawer IDs stay byte-identical; `antigravity-sessions`, `sagittarius-sessions`, `claude-sessions` for the others), at most 100 new chunks per request, repeating with a strict progress guard until `remaining == 0`. `D1DrawerRegistry.upsert_drawers_batch` checks primary keys first and batches D1 statements so new chunks do zero `DELETE FROM drawers_fts` full-table scans. `--install --harness all` disables legacy local ChromaDB hooks by default and wires Cloudflare-safe wake hooks. Fail-open (`{}`), 60s trailing-edge debounce on turn events, immediate on compaction/session-end, spool retry on failure, log `~/.mempalace/hook_state/cloudflare_upload.log`. The route is REST, not an MCP tool.
 
 ## Current Project Status
 
-Checked 2026-12-07. Confirm git with `git status -sb` and `git log -1`. Confirm the palace with `mempalace_status`. Docs commits do not need a deploy.
+Checked 2026-12-21. Confirm git with `git status -sb` and `git log -1`. Confirm the palace with `mempalace_status`. Docs commits do not need a deploy.
 
-- Last deployed code is `11839a1`. Worker version from that deploy: `577d8131-cc8b-4232-b572-f7c094a0f95a`. Live smoke passed then (Access `403` without the service token, then healthz, `401`, status, 25 tools). Cursor on this laptop calls that deploy. Sagittarius on 5090s was reported working after it (`_call_id` is stripped before schema checks).
-- `mempalace_status` on 2026-12-07: 249,154 drawers, 112 wings, 2,883 rooms, backend `cloudflare-vectorize-d1-r2`. Counts move whenever a Cursor hook uploads. Three imports are done: this Mac 55,705, spark1 (same host as gx10) 83,176, 5090s 42,978. Closets and the knowledge graph were not imported.
-- Workers Paid. Last measured window (GraphQL 2026-10-06 through 2026-10-13, discussion only): about $5.70 for that month's run rate. Free tier does not fit this palace: Vectorize about 80.1M stored dimensions vs 5M, D1 about 1.23GB vs 500MB, CPU P90 21–35ms vs 10ms, D1 rows read about 222M/day vs 5M. Do not downgrade.
-- Tests on `11839a1`: 100/100 Cloudflare tests, then a wider pytest run of 207. Re-run before treating that as current.
-- Antigravity headers are filled in. Both `~/.gemini/config/mcp_config.json` and `~/.gemini/antigravity/mcp_config.json` have `Authorization` and both `CF-Access-*` headers set (checked 2026-12-07, values not recorded here). `~/.gemini/config/plugins/mempalace/mcp_config.json` is gone, so the old stdio `mempalace-mcp` name collision file is gone. The plugin directory remains and still mines locally. Nobody has confirmed `mempalace_status` from Antigravity itself since the headers were filled in.
+- Live deployed Worker version: `56561517-ccfd-4c4a-afe9-eaeea56aea32` (multi-harness `/api/transcripts` with `messages` + `harness`, batched D1 upserts avoiding `drawers_fts` full-table scans and deduplicating duplicate batch IDs, room-filtered `list_diary_drawers` with R2 verbatim content hydration, `mempalace_diary_read`/`mempalace_diary_write` upstream parameter compatibility, and `upload_hook.py` immediate-flush bypass + per-conversation `fcntl.flock` serialization). Live smoke passed (`403` Access gate, `/healthz`, `401`, `/api/status`, 25 tools, 14 `readOnlyHint`, `_call_id` stripping, `total_drawers=251955`), plus live MCP `mempalace_diary_read` (`200`, `isError=false`).
+- `mempalace_status` on 2026-12-21: 251,955 drawers, backend `cloudflare-vectorize-d1-r2`. Three historical local imports are done: this Mac 55,705, spark1 (same host as gx10) 83,176, 5090s 42,978. Closets and the knowledge graph were not imported.
+- This Mac is migrated off local ChromaDB hooks across all four harnesses via `hooks/cloudflare/upload_hook.py --install --harness all --config ~/.mempalace/cf-hooks/config.json`: Antigravity (`~/.gemini/config/plugins/mempalace/hooks.json`), Grok Build / Cursor (`~/.cursor/hooks.json`), Sagittarius (`~/.sagittarius/settings.json`), and Claude (`~/.claude/settings.json`). Local ChromaDB HNSW compactor OOM loop is stopped.
+- Workers Paid. Last measured window (GraphQL 2026-10-06 through 2026-10-13, discussion only): about $5.70 for that month's run rate. Free tier does not fit this palace: Vectorize about 80.1M stored dimensions vs 5M, D1 about 1.23GB vs 500MB, CPU P90 21–35ms vs 10ms. Do not downgrade.
+- Tests verified 2026-12-21: 534/534 Cloudflare, storage circuit-breaker, and hook/convo-miner/normalize tests passed (plus 12/12 `test_storage_circuit_breaker.py` re-verified after `format_miner.py` C901 cleanup); `ruff check` and `ruff format --check` clean.
+- Antigravity headers are filled in (`~/.gemini/config/mcp_config.json` and `~/.gemini/antigravity/mcp_config.json`); `~/.gemini/config/plugins/mempalace/mcp_config.json` is disabled. Confirm `mempalace_status` inside Antigravity after reload.
 
 ## Known Constraints
 
 - `uv.lock` is stale upstream (`pyproject.toml` pins ruff 0.16.6, the lock says 0.16.1). `uv run` rewrites the lock. Leave it out of fork commits until upstream refreshes it.
-- `cloudflare-remote` cannot back `mempalace mine`. `get()` applies only `wing` and `room`, so the miner's `source_file` check can match an unrelated drawer and report "already filed" while writing nothing. Use decision 16 for Cursor capture.
-- The first upload of a long transcript is slow (about 100 chunks per 50s; a 2MB, 729-chunk session took about 11 minutes). Steady state is a few chunks per turn.
+- `cloudflare-remote` cannot back `mempalace mine`. `get()` applies only `wing` and `room`, so the miner's `source_file` check can match an unrelated drawer and report "already filed" while writing nothing. Use decision 16 for transcript capture.
+- Large first-time uploads still paginate in 100-chunk requests (now ~3.5s per batch after D1 batching; steady state is a few chunks per turn).
 - `scripts/import_local_palace.py --resume` continues from a Chroma page offset. Chroma does not guarantee order, so resume is not an incremental sync. A later run without `--resume` upserts by drawer id. On the Free plan the importer needs `--batch 5` (CPU error 1102). Paid uses the default 20.
 - D1 `IN` queries chunk at 100 bound parameters. R2 and Vectorize deletes chunk at 1000 ids. Do not add a second FTS delete after `delete_drawers`.
 - `mempalace_search` `query` is keywords. `context` is accepted and not used for the embedding. `limit` is an alias of `max_results`.
@@ -167,11 +168,8 @@ Checked 2026-12-07. Confirm git with `git status -sb` and `git log -1`. Confirm 
 
 ## Open TODOs
 
-- [ ] From Antigravity, reload MCP and call `mempalace_status`. Expect `backend: cloudflare-vectorize-d1-r2`. Headers are already in the two Gemini config files.
-- [ ] Confirm 5090s `~/.mempalace/config.json` has the four `cloudflare_*` keys. The Cursor hook files are installed under `~/.mempalace/hooks`. An earlier check found the keys missing, so the uploader would log and file nothing.
-- [ ] Install the Cursor uploader on any server that does not have it. Installed: this Mac (`~/.cursor/hooks.json`) and spark1/gx10 (one live upload verified).
-- [ ] Decide whether machines that run the uploader should keep the stock local-mine Cursor hook. It also files into the local palace.
-- [ ] Cloudflare upload hooks for Sagittarius and Antigravity. Both still run `mempalace mine` into the local palace.
+- [ ] From Antigravity, reload MCP/hooks and call `mempalace_status`. Expect `backend: cloudflare-vectorize-d1-r2`.
+- [ ] Confirm 5090s `~/.mempalace/config.json` has the four `cloudflare_*` keys and run `hooks/cloudflare/upload_hook.py --install --harness all` on remote servers (5090s, spark1/gx10) so they also stop running local ChromaDB hooks.
 - [ ] Decide whether to import the local knowledge graph into D1 and the closets (`mempalace_closets`, about 1.8k).
 
 ## Not Built
